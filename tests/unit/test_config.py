@@ -12,9 +12,11 @@ from polytranslate.core.config import (
     Settings,
     get_settings,
 )
+from polytranslate.security.keyring import KeyRing, generate_key
 from tests.conftest import DEV_PG, SettingsFactory
 
 STRONG = "A" * 24
+KEYS = KeyRing({1: generate_key()}).serialize().get_secret_value().strip()
 
 
 def test_defaults(make_settings: SettingsFactory) -> None:
@@ -100,15 +102,48 @@ def test_telegram_credentials_must_come_together(make_settings: SettingsFactory)
 def test_prod_guards(
     make_settings: SettingsFactory, overrides: dict[str, str], message: str
 ) -> None:
-    values = {"environment": "prod", "postgres_pw": STRONG, "redis_pw": STRONG}
+    values = {
+        "environment": "prod",
+        "postgres_pw": STRONG,
+        "redis_pw": STRONG,
+        "session_keys": KEYS,
+    }
     values.update(overrides)
     with pytest.raises(ValidationError, match=message):
         make_settings(**values)
 
 
+def test_prod_requires_session_keys(make_settings: SettingsFactory) -> None:
+    with pytest.raises(ValidationError, match="SESSION_KEYS is required"):
+        make_settings(environment="prod", postgres_pw=STRONG, redis_pw=STRONG)
+
+
 def test_prod_accepts_strong_config(make_settings: SettingsFactory) -> None:
-    settings = make_settings(environment="prod", postgres_pw=STRONG, redis_pw=STRONG)
+    settings = make_settings(
+        environment="prod", postgres_pw=STRONG, redis_pw=STRONG, session_keys=KEYS
+    )
     assert settings.environment is Environment.PROD
+    assert settings.key_ring().active_version == 1
+
+
+def test_invalid_session_keys_fail_without_echo(make_settings: SettingsFactory) -> None:
+    bad = "1:" + "QUJD" * 4  # valid base64, wrong length
+    with pytest.raises(ValidationError, match="SESSION_KEYS is invalid") as info:
+        make_settings(session_keys=bad)
+    assert "QUJD" not in str(info.value)
+
+
+def test_session_keys_from_secret_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    (secrets / "postgres_pw").write_text("p", encoding="utf-8")
+    (secrets / "redis_pw").write_text("r", encoding="utf-8")
+    (secrets / "session_keys").write_text(KEYS + "\n", encoding="utf-8")
+    monkeypatch.setenv(SECRETS_DIR_ENV, str(secrets))
+    settings = get_settings()
+    assert settings.key_ring().versions == (1,)
+    assert settings.safe_summary()["session_key_versions"] == [1]
+    assert KEYS.split(":", 1)[1] not in repr(settings) + str(settings.safe_summary())
 
 
 def test_secrets_never_in_repr_or_summary(make_settings: SettingsFactory) -> None:

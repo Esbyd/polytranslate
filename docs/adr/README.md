@@ -12,3 +12,4 @@ superseded by a new ADR that links back to it.
 | [0005](0005-structured-logging-and-redaction.md) | Structured logging with secret redaction | Accepted |
 | [0006](0006-python-toolchain.md) | Python toolchain: uv, ruff, mypy, pytest | Accepted |
 | [0007](0007-network-isolation-of-data-services.md) | Network isolation of PostgreSQL and Redis | Accepted |
+| [0008](0008-session-encryption-and-key-ring.md) | Session encryption with AES-256-GCM and a versioned key ring | Accepted |

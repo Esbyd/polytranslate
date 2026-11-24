@@ -1,1 +1,1 @@
-"""AES-GCM key ring, ownership guards (Phase 2)."""
+"""AES-GCM key ring and session encryption (ADR-0008); ownership guards (Phase 2)."""

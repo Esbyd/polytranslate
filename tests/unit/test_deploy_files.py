@@ -52,7 +52,7 @@ def test_data_services_only_on_internal_network() -> None:
 @pytest.mark.parametrize("name", COMPOSE_FILES)
 def test_credentials_come_from_secret_files(name: str) -> None:
     base = _load("compose.yaml")
-    assert set(base["secrets"]) == {"postgres_pw", "redis_pw"}
+    assert set(base["secrets"]) == {"postgres_pw", "redis_pw", "session_keys"}
     for spec in base["secrets"].values():
         assert spec["file"].startswith("./secrets/")
 
@@ -64,6 +64,14 @@ def test_credentials_come_from_secret_files(name: str) -> None:
     text = (ROOT / name).read_text(encoding="utf-8").upper()
     for key in sorted(FORBIDDEN_ENV_KEYS):
         assert f"{key}=" not in text, f"{name}: inline credential '{key}='"
+
+
+def test_session_keys_reach_only_app_services() -> None:
+    """The key ring must never be mounted into PostgreSQL or Redis (key stays out of the DB)."""
+    base = _load("compose.yaml")
+    for service in DATA_SERVICES:
+        assert "session_keys" not in base["services"][service].get("secrets", [])
+    assert "session_keys" in base["x-app"]["secrets"]
 
 
 def test_redis_conf_holds_no_secret() -> None:

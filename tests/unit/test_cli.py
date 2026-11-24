@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 from polytranslate.apps import cli
-from polytranslate.core.config import Settings
+from polytranslate.core.config import SECRETS_DIR_ENV, Settings
+from polytranslate.security.keyring import KeyRing
 
 
 def test_config_check_prints_safe_summary(
@@ -74,3 +75,36 @@ def test_gen_secrets_creates_and_never_overwrites(
     out = capsys.readouterr().out
     assert "kept (already exists)" in out
     assert first["postgres_pw"] not in out
+    assert KeyRing.parse(first["session_keys"]).versions == (1,)
+
+
+def test_add_session_key_rotates_and_keeps_old_versions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "secrets"
+    assert cli.main(["add-session-key", "--dir", str(target)]) == 2
+    assert "gen-secrets" in capsys.readouterr().err
+
+    cli.generate_secrets(target)
+    before = KeyRing.parse((target / "session_keys").read_text(encoding="utf-8"))
+    assert cli.main(["add-session-key", "--dir", str(target)]) == 0
+    after = KeyRing.parse((target / "session_keys").read_text(encoding="utf-8"))
+    assert after.versions == (1, 2)
+    assert after.key(1) == before.key(1)
+    out = capsys.readouterr().out
+    assert "version 2" in out
+    assert after.serialize().get_secret_value().split("\n")[1] not in out
+    assert not list(target.glob(".*.tmp"))
+
+
+def test_config_check_reports_key_versions_not_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "secrets"
+    cli.generate_secrets(target)
+    monkeypatch.setenv(SECRETS_DIR_ENV, str(target))
+    assert cli.main(["config-check"]) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["session_key_versions"] == [1]
+    key_text = (target / "session_keys").read_text(encoding="utf-8").strip().split(":", 1)[1]
+    assert key_text not in out

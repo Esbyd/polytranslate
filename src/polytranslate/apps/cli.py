@@ -1,8 +1,10 @@
 """Operational CLI.
 
 * ``polytranslate gen-secrets``  - create random local secret files (never overwrites)
+* ``polytranslate add-session-key`` - add a new active version to the session key ring
 * ``polytranslate config-check`` - validate configuration and print a safe summary
 * ``polytranslate doctor``       - check connectivity to PostgreSQL and Redis
+* ``polytranslate migrate``      - run database migrations (upgrade / downgrade / current)
 """
 
 from __future__ import annotations
@@ -24,10 +26,13 @@ from redis.asyncio import Redis
 
 from polytranslate import __version__
 from polytranslate.core.config import Settings, get_settings
+from polytranslate.core.errors import KeyRingError
 from polytranslate.core.logging import configure_logging, get_logger
+from polytranslate.security.keyring import KeyRing, generate_key
 
 _RETRY_INTERVAL_S: Final = 2.0
-SECRET_FILES: Final = ("postgres_pw", "redis_pw")
+SESSION_KEYS_FILE: Final = "session_keys"
+SECRET_FILES: Final = ("postgres_pw", "redis_pw", SESSION_KEYS_FILE)
 
 # (settings, per-check timeout in seconds) -> None; raises on failure.
 Check = Callable[[Settings, float], Awaitable[None]]
@@ -39,10 +44,21 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     gen = sub.add_parser("gen-secrets", help="create random secret files for docker compose")
     gen.add_argument("--dir", type=Path, default=Path("secrets"), help="target directory")
+    add_key = sub.add_parser(
+        "add-session-key", help="add a new active version to secrets/session_keys"
+    )
+    add_key.add_argument("--dir", type=Path, default=Path("secrets"), help="secrets directory")
     sub.add_parser("config-check", help="validate configuration and print a safe summary")
     doctor = sub.add_parser("doctor", help="check connectivity to PostgreSQL and Redis")
     doctor.add_argument("--wait", type=float, default=0.0, help="keep retrying for N seconds")
     doctor.add_argument("--timeout", type=float, default=5.0, help="per-check timeout")
+    migrate = sub.add_parser("migrate", help="run database migrations (ADR-0009)")
+    migrate_sub = migrate.add_subparsers(dest="migrate_command", required=True)
+    up = migrate_sub.add_parser("upgrade", help="upgrade to a revision (default: head)")
+    up.add_argument("revision", nargs="?", default="head")
+    down = migrate_sub.add_parser("downgrade", help="downgrade to a revision (e.g. base)")
+    down.add_argument("revision")
+    migrate_sub.add_parser("current", help="show the current revision")
     return parser
 
 
@@ -61,9 +77,36 @@ def generate_secrets(directory: Path) -> list[Path]:
         except FileExistsError:
             continue
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(secrets.token_urlsafe(32))
+            handle.write(_new_secret_value(name))
         created.append(path)
     return created
+
+
+def _new_secret_value(name: str) -> str:
+    if name == SESSION_KEYS_FILE:
+        return KeyRing({1: generate_key()}).serialize().get_secret_value()
+    return secrets.token_urlsafe(32)
+
+
+def add_session_key(directory: Path) -> int:
+    """Append a new key version to ``session_keys`` (atomic replace); returns the new version.
+
+    Older versions are kept so existing ciphertexts stay readable until they are re-encrypted.
+    """
+    path = directory / SESSION_KEYS_FILE
+    try:
+        current = KeyRing.parse(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise KeyRingError(f"{path} does not exist (run gen-secrets first)") from None
+    updated = current.with_new_key()
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(updated.serialize().get_secret_value())
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+    return updated.active_version
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -124,16 +167,55 @@ async def _doctor(settings: Settings, *, wait_s: float, timeout_s: float) -> boo
         await asyncio.sleep(_RETRY_INTERVAL_S)
 
 
+def _cmd_gen_secrets(args: argparse.Namespace) -> int:
+    directory = cast(Path, args.dir)
+    created = generate_secrets(directory)
+    for name in SECRET_FILES:
+        state = "created" if directory / name in created else "kept (already exists)"
+        print(f"{directory / name}: {state}")
+    return 0
+
+
+def _cmd_add_session_key(args: argparse.Namespace) -> int:
+    try:
+        version = add_session_key(cast(Path, args.dir))
+    except KeyRingError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"session key version {version} added and now active; restart the services")
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    # Imported lazily: Alembic is only needed by this command.
+    from polytranslate.db import migrate  # noqa: PLC0415
+
+    log = get_logger("polytranslate.migrate")
+    command = cast(str, args.migrate_command)
+    if command == "upgrade":
+        migrate.upgrade(cast(str, args.revision))
+    elif command == "downgrade":
+        migrate.downgrade(cast(str, args.revision))
+    else:
+        migrate.current()
+        return 0
+    log.info("migrate_done", action=command, revision=args.revision)
+    return 0
+
+
+# Commands that work on local files and need no runtime configuration.
+_OFFLINE_COMMANDS: Final[dict[str, Callable[[argparse.Namespace], int]]] = {
+    "gen-secrets": _cmd_gen_secrets,
+    "add-session-key": _cmd_add_session_key,
+}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    if args.command == "gen-secrets":
-        directory = cast(Path, args.dir)
-        created = generate_secrets(directory)
-        for name in SECRET_FILES:
-            state = "created" if directory / name in created else "kept (already exists)"
-            print(f"{directory / name}: {state}")
-        return 0
+    offline = _OFFLINE_COMMANDS.get(args.command)
+    if offline is not None:
+        return offline(args)
 
     try:
         settings = get_settings()
@@ -149,6 +231,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "doctor":
         ok = asyncio.run(_doctor(settings, wait_s=args.wait, timeout_s=args.timeout))
         return 0 if ok else 1
+    if args.command == "migrate":
+        return _cmd_migrate(args)
     return 2  # pragma: no cover - argparse enforces a known command
 
 

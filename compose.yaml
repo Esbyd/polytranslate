@@ -22,7 +22,7 @@ x-app: &app
   environment:
     POSTGRES_HOST: postgres
     REDIS_HOST: redis
-  secrets: [postgres_pw, redis_pw]
+  secrets: [postgres_pw, redis_pw, session_keys]
   networks: [data, egress]
   depends_on:
     postgres:
@@ -74,11 +74,29 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # One-shot: applies migrations (ADR-0009), then exits. Application services wait for it.
+  migrate:
+    <<: *app
+    command: ["migrate", "upgrade", "head"]
+    # Settings validation needs every secret, but this job never leaves the internal network.
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   # Phase 1 smoke check: validates config and connectivity, then exits 0.
   app-check:
     <<: *app
     command: ["doctor", "--wait", "60"]
     restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 networks:
   data:
@@ -94,3 +112,5 @@ secrets:
     file: ./secrets/postgres_pw
   redis_pw:
     file: ./secrets/redis_pw
+  session_keys:  # AES-256-GCM key ring for Telegram sessions (ADR-0008); app services only
+    file: ./secrets/session_keys

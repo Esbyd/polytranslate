@@ -35,6 +35,18 @@ services:
         limits:
           memory: 512m
 
+  migrate:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
   app-check:
     <<: *hardening
     image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}

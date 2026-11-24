@@ -21,6 +21,9 @@ from urllib.parse import quote
 from pydantic import Field, PositiveInt, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from polytranslate.core.errors import KeyRingError
+from polytranslate.security.keyring import KeyRing
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 SECRETS_DIR_ENV: Final = "PT_SECRETS_DIR"
@@ -51,6 +54,8 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
         frozen=True,
+        # Never echo raw inputs (which may be secrets) in str(ValidationError).
+        hide_input_in_errors=True,
     )
 
     # --- runtime ---------------------------------------------------------
@@ -71,6 +76,9 @@ class Settings(BaseSettings):
     redis_port: int = Field(default=6379, ge=1, le=65535)
     redis_db: int = Field(default=0, ge=0, le=15)
     redis_pw: SecretStr
+
+    # --- session encryption key ring (secret file, ADR-0008) -------------
+    session_keys: SecretStr | None = None
 
     # --- Telegram (required from Phase 3) ---------------------------------
     telegram_api_id: PositiveInt | None = None
@@ -98,6 +106,13 @@ class Settings(BaseSettings):
         if (self.telegram_api_id is None) != (self.telegram_api_hash is None):
             raise ValueError("TELEGRAM_API_ID and TELEGRAM_API_HASH must be set together")
 
+        if self.session_keys is not None:
+            try:
+                KeyRing.from_secret(self.session_keys)
+            except KeyRingError as exc:
+                # The message never contains key material (see security.keyring).
+                raise ValueError(f"SESSION_KEYS is invalid: {exc}") from None
+
         if self.environment is Environment.PROD:
             problems: list[str] = []
             for name, value in (("POSTGRES_PW", self.postgres_pw), ("REDIS_PW", self.redis_pw)):
@@ -107,6 +122,8 @@ class Settings(BaseSettings):
                 problems.append("LOG_LEVEL=DEBUG is not allowed in prod")
             if self.log_format is not LogFormat.JSON:
                 problems.append("LOG_FORMAT must be 'json' in prod")
+            if self.session_keys is None:
+                problems.append("SESSION_KEYS is required in prod")
             if problems:
                 raise ValueError("; ".join(problems))
         return self
@@ -137,7 +154,16 @@ class Settings(BaseSettings):
             "telegram_api_configured": self.telegram_api_id is not None,
             "bot_token_configured": self.bot_token is not None,
             "admin_ids_count": len(self.admin_ids),
+            "session_key_versions": (
+                list(KeyRing.from_secret(self.session_keys).versions)
+                if self.session_keys is not None
+                else []
+            ),
         }
+
+    def key_ring(self) -> KeyRing:
+        """The session encryption key ring; raises :class:`KeyRingError` if not configured."""
+        return KeyRing.from_secret(self.session_keys)
 
 
 def _is_weak(value: str) -> bool:

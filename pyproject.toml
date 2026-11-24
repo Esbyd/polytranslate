@@ -11,6 +11,9 @@ dependencies = [
   "structlog>=24.4",
   "asyncpg>=0.30",
   "redis>=5.2,<7",
+  "sqlalchemy[asyncio]>=2.0.36,<3",
+  "alembic>=1.14,<2",
+  "cryptography>=44",
 ]
 
 [project.scripts]
@@ -57,6 +60,11 @@ ignore = [
 "tests/**" = ["S101", "S105", "S106", "S108", "PLR2004", "PLC0415"]
 "src/polytranslate/apps/cli.py" = ["T201"]
 "src/polytranslate/core/logging.py" = ["A005"]
+# Frozen Alembic revisions keep Alembic's rendered layout (ADR-0009).
+"src/polytranslate/db/migrations/versions/*.py" = ["E501"]
+
+[tool.ruff.format]
+exclude = ["src/polytranslate/db/migrations/versions/*.py"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["polytranslate"]
