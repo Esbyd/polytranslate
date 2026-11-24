@@ -1,0 +1,26 @@
+.git
+.gitignore
+.venv
+**/__pycache__
+**/*.py[cod]
+.mypy_cache
+.ruff_cache
+.pytest_cache
+.coverage
+htmlcov
+dist
+build
+
+# never bake configuration or secrets into images
+.env
+.env.*
+secrets/
+*.session
+*.session-journal
+
+docs
+tests
+compose*.yaml
+docker
+var
+tmp

@@ -1,0 +1,162 @@
+"""Typed runtime configuration (pydantic-settings).
+
+Sources, highest priority first: explicit init kwargs, environment variables, a local
+``.env`` file, then secret files in the secrets directory (``/run/secrets`` inside Docker,
+overridable with ``PT_SECRETS_DIR``). Database and Redis credentials are expected as secret
+files (``postgres_pw`` / ``redis_pw``), never in ``.env`` or compose files.
+
+Secrets are held as :class:`~pydantic.SecretStr` so they never appear in ``repr``/logs.
+See docs/adr/0004-configuration-and-secrets.md.
+"""
+
+from __future__ import annotations
+
+import os
+from enum import StrEnum
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated, Final, Literal, Self
+from urllib.parse import quote
+
+from pydantic import Field, PositiveInt, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+SECRETS_DIR_ENV: Final = "PT_SECRETS_DIR"
+DEFAULT_SECRETS_DIR: Final = "/run/secrets"
+
+_MIN_PROD_SECRET_LEN: Final = 16
+_WEAK_SECRETS: Final = frozenset({"password", "postgres", "redis", "secret", "changeme", "admin"})
+
+
+class Environment(StrEnum):
+    DEV = "dev"
+    TEST = "test"
+    PROD = "prod"
+
+
+class LogFormat(StrEnum):
+    JSON = "json"
+    CONSOLE = "console"
+
+
+class Settings(BaseSettings):
+    """Process-wide settings. Construct via :func:`get_settings`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        case_sensitive=False,
+        extra="ignore",
+        frozen=True,
+    )
+
+    # --- runtime ---------------------------------------------------------
+    environment: Environment = Environment.DEV
+    service_name: str = "polytranslate"
+    log_level: LogLevel = "INFO"
+    log_format: LogFormat = LogFormat.JSON
+
+    # --- PostgreSQL (internal Docker network only) -----------------------
+    postgres_host: str = "postgres"
+    postgres_port: int = Field(default=5432, ge=1, le=65535)
+    postgres_db: str = "polytranslate"
+    postgres_user: str = "polytranslate"
+    postgres_pw: SecretStr
+
+    # --- Redis (internal Docker network only, AUTH mandatory) ------------
+    redis_host: str = "redis"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_db: int = Field(default=0, ge=0, le=15)
+    redis_pw: SecretStr
+
+    # --- Telegram (required from Phase 3) ---------------------------------
+    telegram_api_id: PositiveInt | None = None
+    telegram_api_hash: SecretStr | None = None
+    bot_token: SecretStr | None = None
+    admin_ids: Annotated[tuple[PositiveInt, ...], NoDecode] = ()
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("admin_ids", mode="before")
+    @classmethod
+    def _parse_admin_ids(cls, value: object) -> object:
+        if isinstance(value, str):
+            parts = (part.strip() for part in value.replace(";", ",").split(","))
+            return tuple(part for part in parts if part)
+        if isinstance(value, int):
+            return (value,)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> Self:
+        if (self.telegram_api_id is None) != (self.telegram_api_hash is None):
+            raise ValueError("TELEGRAM_API_ID and TELEGRAM_API_HASH must be set together")
+
+        if self.environment is Environment.PROD:
+            problems: list[str] = []
+            for name, value in (("POSTGRES_PW", self.postgres_pw), ("REDIS_PW", self.redis_pw)):
+                if _is_weak(value.get_secret_value()):
+                    problems.append(f"{name} is too weak (min {_MIN_PROD_SECRET_LEN} chars)")
+            if self.log_level == "DEBUG":
+                problems.append("LOG_LEVEL=DEBUG is not allowed in prod")
+            if self.log_format is not LogFormat.JSON:
+                problems.append("LOG_FORMAT must be 'json' in prod")
+            if problems:
+                raise ValueError("; ".join(problems))
+        return self
+
+    # --- derived values (kept secret-wrapped on purpose) ------------------
+    def postgres_dsn(self, driver: str = "postgresql") -> SecretStr:
+        user = quote(self.postgres_user, safe="")
+        pw = quote(self.postgres_pw.get_secret_value(), safe="")
+        database = quote(self.postgres_db, safe="")
+        host = f"{self.postgres_host}:{self.postgres_port}"
+        return SecretStr(f"{driver}://{user}:{pw}@{host}/{database}")
+
+    def redis_url(self) -> SecretStr:
+        pw = quote(self.redis_pw.get_secret_value(), safe="")
+        host = f"{self.redis_host}:{self.redis_port}"
+        return SecretStr(f"redis://:{pw}@{host}/{self.redis_db}")
+
+    def safe_summary(self) -> dict[str, object]:
+        """Non-sensitive view of the configuration, safe to print or log."""
+        return {
+            "environment": self.environment.value,
+            "service_name": self.service_name,
+            "log_level": self.log_level,
+            "log_format": self.log_format.value,
+            "postgres": f"{self.postgres_user}@{self.postgres_host}:{self.postgres_port}"
+            f"/{self.postgres_db}",
+            "redis": f"{self.redis_host}:{self.redis_port}/{self.redis_db}",
+            "telegram_api_configured": self.telegram_api_id is not None,
+            "bot_token_configured": self.bot_token is not None,
+            "admin_ids_count": len(self.admin_ids),
+        }
+
+
+def _is_weak(value: str) -> bool:
+    lowered = value.lower()
+    return (
+        len(value) < _MIN_PROD_SECRET_LEN
+        or lowered in _WEAK_SECRETS
+        or "change-me" in lowered
+        or "changeme" in lowered
+    )
+
+
+def secrets_dir() -> Path | None:
+    """Directory with secret files, or None when it does not exist (e.g. local runs)."""
+    candidate = Path(os.environ.get(SECRETS_DIR_ENV, DEFAULT_SECRETS_DIR))
+    return candidate if candidate.is_dir() else None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Load settings once per process."""
+    return Settings(_secrets_dir=secrets_dir())

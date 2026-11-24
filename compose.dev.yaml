@@ -1,0 +1,53 @@
+# Development overrides. Still NO published ports for PostgreSQL/Redis:
+# use `docker compose exec postgres psql -U polytranslate` or the "tools" service instead.
+
+services:
+  app-check:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+
+  # One-off developer container on the same networks:
+  #   docker compose -f compose.yaml -f compose.dev.yaml run --rm tools pytest
+  tools:
+    image: polytranslate:dev
+    build:
+      context: .
+      target: dev
+    profiles: [tools]
+    entrypoint: []
+    command: ["pytest"]
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ENVIRONMENT: dev
+      POSTGRES_HOST: postgres
+      REDIS_HOST: redis
+      # /app is read-only for the non-root user; skip pytest's on-disk cache.
+      PYTEST_ADDOPTS: "-p no:cacheprovider"
+    secrets: [postgres_pw, redis_pw]
+    networks: [data, egress]
+    volumes:
+      - ./src:/app/src:ro
+      - ./tests:/app/tests:ro
+      - ./docker:/app/docker:ro
+      - ./pyproject.toml:/app/pyproject.toml:ro
+      - ./compose.yaml:/app/compose.yaml:ro
+      - ./compose.dev.yaml:/app/compose.dev.yaml:ro
+      - ./compose.prod.yaml:/app/compose.prod.yaml:ro
+      - ./Dockerfile:/app/Dockerfile:ro
+      - ./.gitignore:/app/.gitignore:ro
+      - ./.dockerignore:/app/.dockerignore:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

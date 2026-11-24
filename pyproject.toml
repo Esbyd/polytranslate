@@ -1,0 +1,99 @@
+[project]
+name = "polytranslate"
+version = "0.1.0"
+description = "Multi-tenant Telegram translation relay (PT-SRS-001)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "PolyTranslate" }]
+dependencies = [
+  "pydantic>=2.9,<3",
+  "pydantic-settings>=2.7,<3",
+  "structlog>=24.4",
+  "asyncpg>=0.30",
+  "redis>=5.2,<7",
+]
+
+[project.scripts]
+polytranslate = "polytranslate.apps.cli:main"
+
+[dependency-groups]
+dev = [
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "pytest-cov>=6.0",
+  "pip-audit>=2.7",
+  "pyyaml>=6.0",
+  "types-pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polytranslate"]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+# docs/ holds approved Phase 0 documents; ruff must never reformat code blocks inside them.
+extend-exclude = ["docs"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W", "F", "I", "B", "UP", "N", "S", "BLE", "A", "C4", "DTZ", "T20",
+  "SIM", "PTH", "RUF", "ASYNC", "PL", "TRY", "LOG", "G", "PT", "RET",
+]
+ignore = [
+  "TRY003",   # descriptive messages in exceptions are fine
+  "PLR0913",  # explicit keyword-heavy signatures are fine
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "PLR2004", "PLC0415"]
+"src/polytranslate/apps/cli.py" = ["T201"]
+"src/polytranslate/core/logging.py" = ["A005"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["polytranslate"]
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg", "asyncpg.*"]
+ignore_missing_imports = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "integration: needs real PostgreSQL/Redis (run inside docker compose, PT_INTEGRATION=1)",
+]
+
+[tool.coverage.run]
+source = ["polytranslate"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

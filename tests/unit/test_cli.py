@@ -1,0 +1,76 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from polytranslate.apps import cli
+from polytranslate.core.config import Settings
+
+
+def test_config_check_prints_safe_summary(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("POSTGRES_PW", "very-hidden-pg")
+    monkeypatch.setenv("REDIS_PW", "very-hidden-redis")
+    assert cli.main(["config-check"]) == 0
+    out, err = capsys.readouterr()
+    summary = json.loads(out)
+    assert summary["environment"] == "dev"
+    assert "very-hidden" not in out + err
+
+
+def test_invalid_config_does_not_echo_values(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    monkeypatch.setenv("POSTGRES_PW", "weakpg")
+    monkeypatch.setenv("REDIS_PW", "weakredis")
+    assert cli.main(["config-check"]) == 2
+    _, err = capsys.readouterr()
+    assert "invalid configuration" in err
+    assert "weakpg" not in err
+    assert "weakredis" not in err
+
+
+def test_doctor_reports_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("POSTGRES_PW", "p")
+    monkeypatch.setenv("REDIS_PW", "hiddenredis")
+
+    async def ok(_settings: Settings, _timeout: float) -> None:
+        return None
+
+    async def broken(settings: Settings, _timeout: float) -> None:
+        raise ConnectionRefusedError(f"{settings.redis_url().get_secret_value()} refused")
+
+    monkeypatch.setattr(cli, "_check_postgres", ok)
+    monkeypatch.setattr(cli, "_check_redis", ok)
+    assert cli.main(["doctor"]) == 0
+
+    monkeypatch.setattr(cli, "_check_redis", broken)
+    assert cli.main(["doctor", "--wait", "0"]) == 1
+    _, err = capsys.readouterr()
+    assert "doctor_failed" in err
+    assert "hiddenredis" not in err
+
+
+def test_gen_secrets_creates_and_never_overwrites(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "secrets"
+    assert cli.main(["gen-secrets", "--dir", str(target)]) == 0
+    first = {name: (target / name).read_text(encoding="utf-8") for name in cli.SECRET_FILES}
+    assert all(len(value) >= 40 for value in first.values())
+    assert first["postgres_pw"] != first["redis_pw"]
+
+    (target / "redis_pw").write_text("kept-by-user", encoding="utf-8")
+    assert cli.main(["gen-secrets", "--dir", str(target)]) == 0
+    assert (target / "postgres_pw").read_text(encoding="utf-8") == first["postgres_pw"]
+    assert (target / "redis_pw").read_text(encoding="utf-8") == "kept-by-user"
+
+    out = capsys.readouterr().out
+    assert "kept (already exists)" in out
+    assert first["postgres_pw"] not in out

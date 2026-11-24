@@ -1,0 +1,96 @@
+# PolyTranslate - base Compose file (shared by dev and prod).
+#
+#   dev : docker compose -f compose.yaml -f compose.dev.yaml up --build
+#   prod: docker compose -f compose.yaml -f compose.prod.yaml up -d
+#
+# Security rules (ADR-0007):
+#   * PostgreSQL and Redis publish NO ports and live only on the internal "data" network.
+#   * Credentials come from files in ./secrets (create them with `polytranslate gen-secrets`),
+#     never from .env or this file.
+# Application services (bot, listener, workers, relay, scheduler) are added in later phases.
+
+name: polytranslate
+
+x-app: &app
+  image: polytranslate:${PT_IMAGE_TAG:-local}
+  build:
+    context: .
+    target: runtime
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    POSTGRES_HOST: postgres
+    REDIS_HOST: redis
+  secrets: [postgres_pw, redis_pw]
+  networks: [data, egress]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: polytranslate
+      POSTGRES_USER: polytranslate
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_pw
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets: [postgres_pw]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U polytranslate -d polytranslate"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-bookworm
+    user: "999:999"  # the image's unprivileged "redis" user
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        cp /usr/local/etc/redis/redis.conf /tmp/redis.conf
+        printf 'requirepass %s\n' "$$(cat /run/secrets/redis_pw)" >> /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
+    secrets: [redis_pw]
+    volumes:
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - redisdata:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_pw)\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  # Phase 1 smoke check: validates config and connectivity, then exits 0.
+  app-check:
+    <<: *app
+    command: ["doctor", "--wait", "60"]
+    restart: "no"
+
+networks:
+  data:
+    internal: true  # no route to the outside world
+  egress: {}        # app services only (Telegram / translation APIs)
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+
+secrets:
+  postgres_pw:
+    file: ./secrets/postgres_pw
+  redis_pw:
+    file: ./secrets/redis_pw

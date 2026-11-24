@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Tooling caches / reports
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Local configuration and secrets - never commit
+.env
+.env.*
+!.env.example
+secrets/*
+!secrets/README.md
+
+# Telegram session files (equal to full account access)
+*.session
+*.session-journal
+
+# Media scratch space
+var/
+tmp/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

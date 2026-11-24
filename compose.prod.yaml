@@ -1,0 +1,48 @@
+# Production overrides: hardened containers, bounded logs, explicit image tag.
+#   PT_IMAGE_TAG=<version> docker compose -f compose.yaml -f compose.prod.yaml up -d
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  logging: *logging
+
+services:
+  postgres:
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # Minimum set the official entrypoint needs to init the data dir and drop to "postgres".
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    shm_size: 256m
+    logging: *logging
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+
+  redis:
+    <<: *hardening
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  app-check:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          memory: 256m
