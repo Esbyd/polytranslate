@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from polytranslate.db.engine import SystemScope, Tenant
@@ -151,6 +151,36 @@ class SessionRepository(_TenantRepo):
                 TelegramSession.status == SessionStatus.ACTIVE,
             )
             .values(status=SessionStatus.REVOKED, revoked_at=datetime.now(UTC))
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def mark_invalid(self) -> int:
+        """Telegram rejected the active session (FR-009 "needs re-login")."""
+        result = await self._s.execute(
+            update(TelegramSession)
+            .where(
+                TelegramSession.user_id == self._uid,
+                TelegramSession.status == SessionStatus.ACTIVE,
+            )
+            .values(status=SessionStatus.INVALID, revoked_at=datetime.now(UTC))
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def needs_relogin(self) -> bool:
+        """True when there is no active session but an invalidated one exists."""
+        statuses = set(
+            (
+                await self._s.scalars(
+                    select(TelegramSession.status).where(TelegramSession.user_id == self._uid)
+                )
+            ).all()
+        )
+        return SessionStatus.ACTIVE not in statuses and SessionStatus.INVALID in statuses
+
+    async def purge(self) -> int:
+        """FR-008: delete every stored session of this user, ciphertext included."""
+        result = await self._s.execute(
+            delete(TelegramSession).where(TelegramSession.user_id == self._uid)
         )
         return int(getattr(result, "rowcount", 0) or 0)
 

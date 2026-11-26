@@ -14,6 +14,9 @@ dependencies = [
   "sqlalchemy[asyncio]>=2.0.36,<3",
   "alembic>=1.14,<2",
   "cryptography>=44",
+  "telethon>=1.40,<2",
+  "aiogram>=3.15,<4",
+  "segno>=1.6,<2",
 ]
 
 [project.scripts]
@@ -59,6 +62,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106", "S108", "PLR2004", "PLC0415"]
 "src/polytranslate/apps/cli.py" = ["T201"]
+"src/polytranslate/apps/telegram_cli.py" = ["T201"]
 "src/polytranslate/core/logging.py" = ["A005"]
 # Frozen Alembic revisions keep Alembic's rendered layout (ADR-0009).
 "src/polytranslate/db/migrations/versions/*.py" = ["E501"]
@@ -79,7 +83,7 @@ mypy_path = "src"
 files = ["src", "tests"]
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "asyncpg.*"]
+module = ["asyncpg", "asyncpg.*", "telethon", "telethon.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]

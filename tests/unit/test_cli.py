@@ -78,6 +78,28 @@ def test_gen_secrets_creates_and_never_overwrites(
     assert KeyRing.parse(first["session_keys"]).versions == (1,)
 
 
+def test_gen_secrets_refuses_a_folder_docker_left_behind(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Docker creates an empty folder when a `secrets:` file is missing (seen in Phase 3).
+    target = tmp_path / "secrets"
+    (target / "session_keys").mkdir(parents=True)
+    assert cli.main(["gen-secrets", "--dir", str(target)]) == 2
+    err = capsys.readouterr().err
+    assert "session_keys" in err
+    assert "is a folder, not a file" in err
+    # Nothing is written while the path is blocked.
+    assert not (target / "postgres_pw").exists()
+    assert not (target / "redis_pw").exists()
+
+    assert cli.main(["add-session-key", "--dir", str(target)]) == 2
+    assert "is a folder, not a file" in capsys.readouterr().err
+
+    (target / "session_keys").rmdir()
+    assert cli.main(["gen-secrets", "--dir", str(target)]) == 0
+    assert (target / "session_keys").is_file()
+
+
 def test_add_session_key_rotates_and_keeps_old_versions(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

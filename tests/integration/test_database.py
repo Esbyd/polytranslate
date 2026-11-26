@@ -264,3 +264,42 @@ async def test_session_storage_and_key_rotation(factory: SessionFactory) -> None
         assert await repo.load_active() == plaintext
         versions = set(await tenant.session.scalars(select(TelegramSession.key_version)))
         assert versions == {2}
+
+
+# --------------------------------------------------------------------------- login session store
+async def test_db_session_store_lifecycle(factory: SessionFactory) -> None:
+    """The store the login service uses (FR-007..FR-009), on the real schema and RLS."""
+    from polytranslate.telegram.session_store import DbSessionStore
+
+    ring = KeyRing({1: generate_key()})
+    await _sync_keys(factory, ring)
+    store = DbSessionStore(factory, SessionCipher(ring))
+    user_a, user_b = await _make_user(factory), await _make_user(factory)
+    session_a = "string-session-" + secrets.token_urlsafe(16)
+
+    assert await store.load(user_a) is None
+    assert not await store.needs_relogin(user_a)
+
+    await store.save(user_a, session_a, dc_id=4)
+    assert await store.load(user_a) == session_a
+    assert await store.load(user_b) is None  # RLS: another tenant sees nothing
+    async with tenant_scope(factory, user_a) as tenant:
+        assert await tenant.session.scalar(select(TelegramSession.dc_id)) == 4
+
+    # Telegram revoked the session: it is kept as INVALID and the user must log in again.
+    await store.mark_invalid(user_a)
+    assert await store.load(user_a) is None
+    assert await store.needs_relogin(user_a)
+    assert not await store.needs_relogin(user_b)
+
+    # A new login clears the "needs re-login" state.
+    await store.save(user_a, session_a, dc_id=2)
+    assert not await store.needs_relogin(user_a)
+
+    # FR-008: disconnect deletes every row of this user, and only this user's rows.
+    await store.save(user_b, "other-" + secrets.token_urlsafe(8), dc_id=None)
+    assert await store.purge(user_a)
+    assert not await store.purge(user_a)  # nothing left the second time
+    async with tenant_scope(factory, user_a) as tenant:
+        assert await tenant.session.scalar(select(func.count()).select_from(TelegramSession)) == 0
+    assert await store.load(user_b) is not None

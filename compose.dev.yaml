@@ -44,7 +44,8 @@ services:
       REDIS_HOST: redis
       # /app is read-only for the non-root user; skip pytest's on-disk cache.
       PYTEST_ADDOPTS: "-p no:cacheprovider"
-    secrets: [postgres_pw, redis_pw]
+    # session_keys: the `telegram` commands encrypt sessions with it (ADR-0008).
+    secrets: [postgres_pw, redis_pw, session_keys]
     networks: [data, egress]
     volumes:
       - ./src:/app/src:ro

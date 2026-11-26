@@ -5,6 +5,7 @@
 * ``polytranslate config-check`` - validate configuration and print a safe summary
 * ``polytranslate doctor``       - check connectivity to PostgreSQL and Redis
 * ``polytranslate migrate``      - run database migrations (upgrade / downgrade / current)
+* ``polytranslate telegram``     - manual Telegram login / status / logout (ADR-0010)
 """
 
 from __future__ import annotations
@@ -59,7 +60,32 @@ def _build_parser() -> argparse.ArgumentParser:
     down = migrate_sub.add_parser("downgrade", help="downgrade to a revision (e.g. base)")
     down.add_argument("revision")
     migrate_sub.add_parser("current", help="show the current revision")
+    telegram = sub.add_parser("telegram", help="manual Telegram account login check (ADR-0010)")
+    telegram_sub = telegram.add_subparsers(dest="telegram_command", required=True)
+    for name, text in (
+        ("login", "log in and store the session encrypted"),
+        ("status", "check the stored session against Telegram"),
+        ("logout", "log out on Telegram and delete the stored session"),
+    ):
+        cmd = telegram_sub.add_parser(name, help=text)
+        cmd.add_argument("--tg-user-id", type=int, required=True, help="Telegram user id")
+        if name == "login":
+            cmd.add_argument("--method", choices=("qr", "code"), default="qr")
     return parser
+
+
+class SecretPathError(Exception):
+    """A secret path exists but is a folder, not a file."""
+
+
+def _folder_message(paths: Sequence[Path]) -> str:
+    # Docker creates an empty folder when the file behind a `secrets:` entry is missing; the
+    # container then sees no secret and the cause is easy to miss.
+    names = ", ".join(str(path) for path in paths)
+    return (
+        f"{names}: is a folder, not a file (Docker creates an empty folder when a secret file "
+        "is missing). Delete the folder if it is empty, then run gen-secrets again"
+    )
 
 
 def generate_secrets(directory: Path) -> list[Path]:
@@ -67,7 +93,11 @@ def generate_secrets(directory: Path) -> list[Path]:
 
     The directory is private (0700). Files are 0644 so the non-root container user can read
     the bind-mounted file; outside the container they stay protected by the directory mode.
+    Raises :class:`SecretPathError` before writing anything if a secret path is a folder.
     """
+    blocked = [directory / name for name in SECRET_FILES if (directory / name).is_dir()]
+    if blocked:
+        raise SecretPathError(_folder_message(blocked))
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     created: list[Path] = []
     for name in SECRET_FILES:
@@ -94,6 +124,8 @@ def add_session_key(directory: Path) -> int:
     Older versions are kept so existing ciphertexts stay readable until they are re-encrypted.
     """
     path = directory / SESSION_KEYS_FILE
+    if path.is_dir():
+        raise KeyRingError(_folder_message([path]))
     try:
         current = KeyRing.parse(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -169,7 +201,11 @@ async def _doctor(settings: Settings, *, wait_s: float, timeout_s: float) -> boo
 
 def _cmd_gen_secrets(args: argparse.Namespace) -> int:
     directory = cast(Path, args.dir)
-    created = generate_secrets(directory)
+    try:
+        created = generate_secrets(directory)
+    except SecretPathError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     for name in SECRET_FILES:
         state = "created" if directory / name in created else "kept (already exists)"
         print(f"{directory / name}: {state}")
@@ -203,6 +239,22 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_telegram(settings: Settings, args: argparse.Namespace) -> int:
+    if args.command != "telegram":  # pragma: no cover - argparse enforces a known command
+        return 2
+    # Imported lazily: Telethon is only needed by this command.
+    from polytranslate.apps import telegram_cli  # noqa: PLC0415
+
+    return asyncio.run(
+        telegram_cli.run(
+            settings,
+            cast(str, args.telegram_command),
+            tg_user_id=cast(int, args.tg_user_id),
+            method=cast(str, getattr(args, "method", "qr")),
+        )
+    )
+
+
 # Commands that work on local files and need no runtime configuration.
 _OFFLINE_COMMANDS: Final[dict[str, Callable[[argparse.Namespace], int]]] = {
     "gen-secrets": _cmd_gen_secrets,
@@ -233,7 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if ok else 1
     if args.command == "migrate":
         return _cmd_migrate(args)
-    return 2  # pragma: no cover - argparse enforces a known command
+    return _cmd_telegram(settings, args)
 
 
 if __name__ == "__main__":  # pragma: no cover
