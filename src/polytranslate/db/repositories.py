@@ -11,13 +11,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from polytranslate.db.engine import SystemScope, Tenant
 from polytranslate.db.models import (
     LANG_RE,
     TELEGRAM_SESSION_ID_SEQ,
+    ChatKind,
     DestinationGroup,
     EncryptionKey,
     KeyState,
@@ -185,7 +186,67 @@ class SessionRepository(_TenantRepo):
         return int(getattr(result, "rowcount", 0) or 0)
 
 
+class SourceCatalog:
+    """Global, non-sensitive catalogue of Telegram chats (``source_chats`` has no RLS)."""
+
+    def __init__(self, session_owner: Tenant | SystemScope) -> None:
+        self._s = session_owner.session
+
+    async def upsert(
+        self,
+        tg_chat_id: int,
+        *,
+        kind: ChatKind,
+        title: str | None,
+        username: str | None,
+        is_protected: bool = False,
+    ) -> SourceChat:
+        values = pg_insert(SourceChat).values(
+            tg_chat_id=tg_chat_id,
+            kind=kind,
+            title=title,
+            username=username,
+            is_protected=is_protected,
+        )
+        stmt = values.on_conflict_do_update(
+            index_elements=[SourceChat.tg_chat_id],
+            set_={
+                "kind": values.excluded.kind,
+                "title": values.excluded.title,
+                "username": values.excluded.username,
+                "is_protected": values.excluded.is_protected,
+                "updated_at": func.now(),
+            },
+        ).returning(SourceChat)
+        chat = await self._s.scalar(stmt, execution_options={"populate_existing": True})
+        assert chat is not None  # noqa: S101 - RETURNING of an upsert always yields a row
+        return chat
+
+
 class SourceRepository(_TenantRepo):
+    async def enable(self, chat: SourceChat, *, access_hash: int | None = None) -> UserSource:
+        """FR-011 / FR-014: idempotent. Re-adding an existing source re-activates it."""
+        values = pg_insert(UserSource).values(
+            user_id=self._uid, source_chat_id=chat.id, access_hash=access_hash
+        )
+        stmt = values.on_conflict_do_update(
+            index_elements=[UserSource.user_id, UserSource.source_chat_id],
+            set_={
+                "is_active": True,
+                "access_hash": func.coalesce(values.excluded.access_hash, UserSource.access_hash),
+                "updated_at": func.now(),
+            },
+        ).returning(UserSource)
+        source = await self._s.scalar(stmt, execution_options={"populate_existing": True})
+        assert source is not None  # noqa: S101 - RETURNING of an upsert always yields a row
+        return source
+
+    async def remove(self, source_id: int) -> None:
+        """FR-012: stop and forget a source. Its messages, cursor and topics go with it."""
+        source = await self.get(source_id)
+        await self._s.delete(source)
+        await self._s.flush()
+
     async def add(self, chat: SourceChat, *, access_hash: int | None = None) -> UserSource:
         source = UserSource(user_id=self._uid, source_chat_id=chat.id, access_hash=access_hash)
         self._s.add(source)

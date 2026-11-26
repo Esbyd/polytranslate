@@ -35,7 +35,15 @@ TENANT_TABLES: Final[dict[str, str]] = {
     "user_target_languages": "user_id",
     "job_outbox": "user_id",
     "deletion_requests": "user_id",
+    "listener_leases": "user_id",  # revision 0002
 }
+
+# Tables created by later revisions. Revision 0001 is frozen and calls setup_sql(), so setup_sql()
+# must keep producing exactly the 0001 statements; each later revision calls table_sql() itself.
+LATER_TABLES: Final[dict[str, tuple[str, ...]]] = {
+    "0002": ("listener_leases",),
+}
+_LATER: Final = frozenset(t for tables in LATER_TABLES.values() for t in tables)
 # System-only: no tenant policy at all.
 SYSTEM_TABLES: Final = ("audit_logs",)
 # Shared, non-sensitive catalogues without RLS.
@@ -121,13 +129,23 @@ def grant_sql(table: str) -> list[str]:
     return [f"GRANT {privileges} ON {table} TO {APP_ROLE}"]
 
 
-def setup_sql() -> list[str]:
-    """Everything the initial migration runs after the tables exist."""
-    statements = [CREATE_ROLE_SQL, *FUNCTIONS_SQL, f"GRANT USAGE ON SCHEMA public TO {APP_ROLE}"]
-    for table in (*TENANT_TABLES, *SYSTEM_TABLES, *GLOBAL_TABLES):
-        statements += grant_sql(table)
-    for table in (*TENANT_TABLES, *SYSTEM_TABLES):
+def table_sql(table: str) -> list[str]:
+    """Grants and RLS for one table added by a later revision."""
+    statements = grant_sql(table)
+    if table not in GLOBAL_TABLES:
         statements += enable_rls_sql(table)
+    return statements
+
+
+def setup_sql() -> list[str]:
+    """Everything the initial migration (0001) runs after its tables exist."""
+    statements = [CREATE_ROLE_SQL, *FUNCTIONS_SQL, f"GRANT USAGE ON SCHEMA public TO {APP_ROLE}"]
+    initial = [t for t in (*TENANT_TABLES, *SYSTEM_TABLES, *GLOBAL_TABLES) if t not in _LATER]
+    for table in initial:
+        statements += grant_sql(table)
+    for table in initial:
+        if table not in GLOBAL_TABLES:
+            statements += enable_rls_sql(table)
     statements.append(f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {APP_ROLE}")
     statements.append(AUDIT_TRIGGER_SQL)
     return statements

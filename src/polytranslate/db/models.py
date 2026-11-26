@@ -304,6 +304,8 @@ class Message(Base):
     grouped_id: Mapped[int | None]  # albums
     # The ``text`` attribute shadows sqlalchemy.text inside this class body, hence false().
     text: Mapped[str | None]
+    # SHA-256 of the normalised text; an edit counts only when it changes (DEC-01, ADR-0011).
+    text_hash: Mapped[bytes | None] = mapped_column(LargeBinary)
     has_media: Mapped[bool] = mapped_column(server_default=false())
     is_deleted: Mapped[bool] = mapped_column(server_default=false())
     source_date: Mapped[datetime]
@@ -319,6 +321,9 @@ class Message(Base):
         UniqueConstraint("user_source_id", "tg_message_id", "version"),
         UniqueConstraint("user_id", "id"),
         CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(
+            "text_hash IS NULL OR octet_length(text_hash) = 32", name="text_hash_length"
+        ),
         Index("ix_messages_user_id_created_at", "user_id", "created_at"),  # TTL cleanup
     )
 
@@ -474,6 +479,26 @@ class OutboxJob(Base):
         ),
         CheckConstraint("attempts >= 0", name="attempts_non_negative"),
     )
+
+
+class ListenerLease(Base):
+    """Which listener process owns a user's Telegram connection (ADR-0011).
+
+    ``token`` is a fencing token: it grows on every takeover, so a process that has lost its
+    lease can no longer renew or release it. Times are always the database clock (``now()``).
+    """
+
+    __tablename__ = "listener_leases"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    owner: Mapped[str]
+    token: Mapped[int]
+    expires_at: Mapped[datetime]
+    acquired_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (CheckConstraint("token >= 1", name="token_positive"),)
 
 
 class AuditLog(Base):

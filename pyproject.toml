@@ -17,6 +17,8 @@ dependencies = [
   "telethon>=1.40,<2",
   "aiogram>=3.15,<4",
   "segno>=1.6,<2",
+  "taskiq>=0.11.12,<0.13",
+  "taskiq-redis>=1.0,<2",
 ]
 
 [project.scripts]
@@ -63,6 +65,7 @@ ignore = [
 "tests/**" = ["S101", "S105", "S106", "S108", "PLR2004", "PLC0415"]
 "src/polytranslate/apps/cli.py" = ["T201"]
 "src/polytranslate/apps/telegram_cli.py" = ["T201"]
+"src/polytranslate/apps/listener_smoke.py" = ["T201"]
 "src/polytranslate/core/logging.py" = ["A005"]
 # Frozen Alembic revisions keep Alembic's rendered layout (ADR-0009).
 "src/polytranslate/db/migrations/versions/*.py" = ["E501"]

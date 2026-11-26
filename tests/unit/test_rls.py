@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import cast
 
 import pytest
@@ -44,8 +45,32 @@ def test_global_tables_hold_no_user_data() -> None:
         assert "user_id" not in Base.metadata.tables[table].c
 
 
-def test_setup_enables_rls_and_grants_for_every_table() -> None:
+def _all_migration_sql() -> str:
+    """What the migrations run in total: 0001's setup plus each later revision's tables."""
+    statements = list(rls.setup_sql())
+    for tables in rls.LATER_TABLES.values():
+        for table in tables:
+            statements += rls.table_sql(table)
+    return "\n".join(statements)
+
+
+def test_initial_setup_skips_later_tables() -> None:
+    """0001 is frozen: setup_sql() must not grow when a later revision adds a table."""
     sql = "\n".join(rls.setup_sql())
+    for tables in rls.LATER_TABLES.values():
+        for table in tables:
+            assert f" {table} " not in sql
+            assert f" {table}\n" not in sql
+
+
+def test_later_tables_are_classified_once() -> None:
+    later = [table for tables in rls.LATER_TABLES.values() for table in tables]
+    assert len(later) == len(set(later))
+    assert set(later) <= ALL_TABLES
+
+
+def test_setup_enables_rls_and_grants_for_every_table() -> None:
+    sql = _all_migration_sql()
     for table in PROTECTED:
         assert f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" in sql
         assert f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY" in sql
@@ -56,11 +81,20 @@ def test_setup_enables_rls_and_grants_for_every_table() -> None:
     assert "NOLOGIN" in sql
 
 
-def test_initial_migration_creates_every_table() -> None:
-    source = (migrate.MIGRATIONS_DIR / "versions" / "0001_initial.py").read_text(encoding="utf-8")
+def test_migrations_create_every_table() -> None:
+    versions = migrate.MIGRATIONS_DIR / "versions"
+    initial = (versions / "0001_initial.py").read_text(encoding="utf-8")
     for table in ALL_TABLES:
-        assert f"op.create_table('{table}'" in source
-        assert f"op.drop_table('{table}')" in source
+        revision = next((rev for rev, tables in rls.LATER_TABLES.items() if table in tables), None)
+        if revision is None:
+            source = initial
+        else:
+            [path] = versions.glob(f"{revision}_*.py")
+            source = path.read_text(encoding="utf-8")
+            assert f'rls.LATER_TABLES["{revision}"]' in source  # grants and RLS applied
+        quoted = rf"""\(\s*['"]{re.escape(table)}['"]"""
+        assert re.search(r"op\.create_table" + quoted, source), table
+        assert re.search(r"op\.drop_table" + quoted, source), table
 
 
 @pytest.mark.parametrize("bad", [0, -1, True])

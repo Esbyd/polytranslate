@@ -9,14 +9,16 @@ They run against a throw-away database next to the real one, so the dev data is 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import secrets
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 from typing import Final
 
 import asyncpg
 import pytest
-from sqlalchemy import func, insert, select, text
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
@@ -31,7 +33,19 @@ from polytranslate.db.engine import (
     system_scope,
     tenant_scope,
 )
-from polytranslate.db.models import DestinationGroup, SessionStatus, TelegramSession, User
+from polytranslate.db.models import (
+    ChatKind,
+    DestinationGroup,
+    Message,
+    OutboxJob,
+    OutboxStatus,
+    SessionStatus,
+    SourceChat,
+    TelegramSession,
+    User,
+    UserSource,
+)
+from polytranslate.db.pipeline import IngestOutcome, LeaseLostError, OutboxRepository
 from polytranslate.db.repositories import (
     DestinationRepository,
     KeyRegistry,
@@ -39,6 +53,11 @@ from polytranslate.db.repositories import (
     UserDirectory,
     rotate_sessions,
 )
+from polytranslate.domain.messages import FilterReason
+from polytranslate.jobs import kinds
+from polytranslate.jobs.outbox import OutboxRelay, RelayConfig
+from polytranslate.listener.events import IncomingMessage
+from polytranslate.listener.store import DbListenerStore
 from polytranslate.security.crypto import SessionCipher, session_context
 from polytranslate.security.keyring import KeyRing, generate_key
 
@@ -303,3 +322,343 @@ async def test_db_session_store_lifecycle(factory: SessionFactory) -> None:
     async with tenant_scope(factory, user_a) as tenant:
         assert await tenant.session.scalar(select(func.count()).select_from(TelegramSession)) == 0
     assert await store.load(user_b) is not None
+
+
+# --------------------------------------------------------------------------- listener pipeline
+async def _make_source(
+    factory: SessionFactory,
+    user_id: int,
+    *,
+    kind: ChatKind = ChatKind.CHANNEL,
+    settings: dict[str, object] | None = None,
+) -> tuple[int, int]:
+    """Returns ``(user_source_id, tg_chat_id)``."""
+    tg_chat_id = -(10**12) - _new_tg_id()
+    async with system_scope(factory) as scope:
+        chat_id = await scope.session.scalar(
+            insert(SourceChat).values(tg_chat_id=tg_chat_id, kind=kind).returning(SourceChat.id)
+        )
+    async with tenant_scope(factory, user_id) as tenant:
+        source_id = await tenant.session.scalar(
+            insert(UserSource)
+            .values(user_id=user_id, source_chat_id=chat_id, settings=settings or {})
+            .returning(UserSource.id)
+        )
+    assert source_id is not None
+    return source_id, tg_chat_id
+
+
+async def _pause_source(factory: SessionFactory, user_id: int, source_id: int) -> None:
+    async with tenant_scope(factory, user_id) as tenant:
+        await tenant.session.execute(
+            update(UserSource).where(UserSource.id == source_id).values(is_active=False)
+        )
+
+
+def _incoming(
+    chat_id: int, message_id: int, body: str | None = "hello", **extra: bool
+) -> IncomingMessage:
+    return IncomingMessage(
+        chat_id=chat_id, message_id=message_id, date=datetime.now(UTC), text=body, **extra
+    )
+
+
+def _listener_store(factory: SessionFactory) -> DbListenerStore:
+    return DbListenerStore(factory, SessionCipher(KeyRing({1: generate_key()})))
+
+
+async def test_listener_lease_fencing(factory: SessionFactory) -> None:
+    """ADR-0011: one owner per user; a process that lost its lease can write nothing."""
+    store = _listener_store(factory)
+    user = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+
+    token_a = await store.acquire(user, "proc-a", 30)
+    assert token_a is not None
+    assert await store.acquire(user, "proc-b", 30) is None  # held
+    assert await store.renew(user, "proc-a", token_a, 30)
+    assert not await store.renew(user, "proc-b", token_a, 30)
+    stored = await store.record_new(user, token_a, source_id, _incoming(chat, 1))
+    assert stored.outcome is IngestOutcome.STORED
+
+    # proc-a stalls and its lease runs out; proc-b takes over with a higher token.
+    assert await store.renew(user, "proc-a", token_a, 0)
+    token_b = await store.acquire(user, "proc-b", 30)
+    assert token_b == token_a + 1
+    assert not await store.renew(user, "proc-a", token_a, 30)
+    with pytest.raises(LeaseLostError):
+        await store.record_new(user, token_a, source_id, _incoming(chat, 2))
+    await store.release(user, "proc-a", token_a)  # a stale release changes nothing
+    assert await store.renew(user, "proc-b", token_b, 30)
+
+    # A released lease keeps its token, so the next owner never reuses an old one.
+    await store.release(user, "proc-b", token_b)
+    assert await store.acquire(user, "proc-a", 30) == token_b + 1
+
+
+async def test_ingest_store_edit_delete(factory: SessionFactory) -> None:
+    """FR-022..FR-027, DEC-01/02: idempotent storage, real edits only, soft deletes, outbox."""
+    store = _listener_store(factory)
+    user = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user, settings={"skip_forwards": True})
+    token = await store.acquire(user, "proc", 30)
+    assert token is not None
+    [ref] = await store.active_sources(user)
+    assert (ref.user_source_id, ref.tg_chat_id, ref.last_message_id) == (source_id, chat, 0)
+
+    new = await store.record_new(user, token, source_id, _incoming(chat, 10, "Hello"))
+    assert (new.outcome, new.version) == (IngestOutcome.STORED, 1)
+    again = await store.record_new(user, token, source_id, _incoming(chat, 10, "Hello"))
+    assert again.outcome is IngestOutcome.DUPLICATE
+    forward = await store.record_new(
+        user, token, source_id, _incoming(chat, 11, "fwd", is_forward=True)
+    )
+    assert (forward.outcome, forward.reason) == (IngestOutcome.FILTERED, FilterReason.FORWARD)
+    empty = await store.record_new(user, token, source_id, _incoming(chat, 12, None))
+    assert (empty.outcome, empty.reason) == (IngestOutcome.FILTERED, FilterReason.EMPTY)
+
+    cosmetic = await store.record_edit(user, token, source_id, _incoming(chat, 10, "Hello  \n"))
+    assert cosmetic.outcome is IngestOutcome.UNCHANGED
+    edited = await store.record_edit(user, token, source_id, _incoming(chat, 10, "Hello, world"))
+    assert (edited.outcome, edited.version) == (IngestOutcome.STORED, 2)
+    unknown = await store.record_edit(user, token, source_id, _incoming(chat, 99))
+    assert unknown.outcome is IngestOutcome.UNKNOWN
+
+    [ref] = await store.active_sources(user)
+    assert ref.last_message_id == 12  # filtered messages move the cursor as well
+
+    assert await store.record_delete(user, token, source_id, [10, 404]) == 2  # both versions
+    assert await store.record_delete(user, token, source_id, [10]) == 0
+
+    async with system_scope(factory) as scope:
+        jobs = (
+            await scope.session.execute(
+                select(OutboxJob.kind, OutboxJob.payload, OutboxJob.dedup_key)
+                .where(OutboxJob.user_id == user)
+                .order_by(OutboxJob.id)
+            )
+        ).all()
+        versions = (
+            await scope.session.execute(
+                select(Message.version, Message.is_deleted)
+                .where(Message.user_id == user)
+                .order_by(Message.version)
+            )
+        ).all()
+    assert [tuple(job) for job in jobs] == [
+        (
+            kinds.TRANSLATE_MESSAGE,
+            {"message_id": new.message_id},
+            kinds.dedup_key(kinds.TRANSLATE_MESSAGE, new.message_id or 0),
+        ),
+        (
+            kinds.TRANSLATE_EDIT,
+            {"message_id": edited.message_id},
+            kinds.dedup_key(kinds.TRANSLATE_EDIT, edited.message_id or 0),
+        ),
+    ]
+    assert [tuple(row) for row in versions] == [(1, True), (2, True)]
+
+    # Another tenant cannot write into this source, even with a valid lease of its own.
+    other = await _make_user(factory)
+    other_token = await store.acquire(other, "proc", 30)
+    assert other_token is not None
+    foreign = await store.record_new(other, other_token, source_id, _incoming(chat, 50))
+    assert foreign.outcome is IngestOutcome.INACTIVE
+
+    # A paused source accepts nothing and is no longer listened to.
+    await _pause_source(factory, user, source_id)
+    paused = await store.record_new(user, token, source_id, _incoming(chat, 13))
+    assert paused.outcome is IngestOutcome.INACTIVE
+    assert await store.active_sources(user) == []
+
+
+async def test_basic_group_delete_without_chat_id(factory: SessionFactory) -> None:
+    """Telegram omits the chat for basic-group deletions; only group sources may match."""
+    store = _listener_store(factory)
+    user = await _make_user(factory)
+    group_id, group_chat = await _make_source(factory, user, kind=ChatKind.GROUP)
+    channel_id, channel_chat = await _make_source(factory, user)
+    token = await store.acquire(user, "proc", 30)
+    assert token is not None
+    await store.record_new(user, token, group_id, _incoming(group_chat, 7))
+    await store.record_new(user, token, channel_id, _incoming(channel_chat, 7))
+
+    assert await store.record_delete(user, token, None, [7]) == 1
+    async with system_scope(factory) as scope:
+        rows = (
+            await scope.session.execute(
+                select(Message.user_source_id, Message.is_deleted).where(Message.user_id == user)
+            )
+        ).all()
+    assert dict(rows) == {group_id: True, channel_id: False}
+
+
+class _FakePublisher:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, int]] = []
+        self.fail = False
+
+    async def publish(self, kind: str, job_id: int) -> None:
+        if self.fail:
+            raise ConnectionError("broker unavailable")
+        self.sent.append((kind, job_id))
+
+
+async def _job(factory: SessionFactory, job_id: int) -> OutboxJob:
+    async with system_scope(factory) as scope:
+        job = await scope.session.get(OutboxJob, job_id)
+        assert job is not None
+        scope.session.expunge(job)
+        return job
+
+
+async def _make_job(factory: SessionFactory, store: DbListenerStore) -> int:
+    user = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+    token = await store.acquire(user, "proc", 30)
+    assert token is not None
+    result = await store.record_new(user, token, source_id, _incoming(chat, 1))
+    assert result.message_id is not None
+    async with system_scope(factory) as scope:
+        job_id = await scope.session.scalar(
+            select(OutboxJob.id).where(
+                OutboxJob.dedup_key == kinds.dedup_key(kinds.TRANSLATE_MESSAGE, result.message_id)
+            )
+        )
+    assert job_id is not None
+    return job_id
+
+
+async def _make_due(factory: SessionFactory, job_id: int, **values: object) -> None:
+    async with system_scope(factory) as scope:
+        await scope.session.execute(
+            update(OutboxJob).where(OutboxJob.id == job_id).values(**values)
+        )
+
+
+async def test_outbox_relay_retries_requeues_and_dead_letters(factory: SessionFactory) -> None:
+    """ADR-0003, NFR-008..NFR-010: at-least-once delivery that survives broker trouble."""
+    store = _listener_store(factory)
+    job_id = await _make_job(factory, store)
+    publisher = _FakePublisher()
+    relay = OutboxRelay(
+        factory, publisher, config=RelayConfig(batch=1000, ack_timeout_s=60, max_attempts=2)
+    )
+
+    # Broker down: the job stays pending, postponed; it is not an attempt.
+    publisher.fail = True
+    assert (await relay.run_once()).postponed >= 1
+    job = await _job(factory, job_id)
+    assert (job.status, job.attempts, job.last_error_code) == (
+        OutboxStatus.PENDING, 0, "ConnectionError",
+    )  # fmt: skip
+
+    # Broker back: the job is published once and marked dispatched.
+    publisher.fail = False
+    await _make_due(factory, job_id, available_at=func.now())
+    await relay.run_once()
+    assert (kinds.TRANSLATE_MESSAGE, job_id) in publisher.sent
+    job = await _job(factory, job_id)
+    assert (job.status, job.attempts, job.last_error_code) == (OutboxStatus.DISPATCHED, 1, None)
+    await relay.run_once()
+    assert publisher.sent.count((kinds.TRANSLATE_MESSAGE, job_id)) == 1
+
+    # Never acknowledged: requeued and published again ...
+    await _make_due(factory, job_id, dispatched_at=text("now() - interval '1 hour'"))
+    await relay.run_once()
+    assert publisher.sent.count((kinds.TRANSLATE_MESSAGE, job_id)) == 2
+    assert (await _job(factory, job_id)).attempts == 2
+
+    # ... until max_attempts, then dead-lettered.
+    await _make_due(factory, job_id, dispatched_at=text("now() - interval '1 hour'"))
+    await relay.run_once()
+    job = await _job(factory, job_id)
+    assert (job.status, job.last_error_code) == (OutboxStatus.FAILED, "ack_timeout")
+    assert publisher.sent.count((kinds.TRANSLATE_MESSAGE, job_id)) == 2
+
+
+async def test_outbox_complete(factory: SessionFactory) -> None:
+    store = _listener_store(factory)
+    job_id = await _make_job(factory, store)
+    async with system_scope(factory) as scope:
+        assert not await OutboxRepository(scope).complete(job_id)  # not dispatched yet
+    await OutboxRelay(factory, _FakePublisher(), config=RelayConfig(batch=1000)).run_once()
+    async with system_scope(factory) as scope:
+        assert await OutboxRepository(scope).complete(job_id)
+    async with system_scope(factory) as scope:
+        assert not await OutboxRepository(scope).complete(job_id)  # only once
+    assert (await _job(factory, job_id)).status is OutboxStatus.DONE
+
+
+async def test_shard_candidates(factory: SessionFactory) -> None:
+    """Only active users with an active session and an active source are listened to."""
+    ring = KeyRing({1: generate_key()})
+    await _sync_keys(factory, ring)
+    from polytranslate.telegram.session_store import DbSessionStore
+
+    sessions = DbSessionStore(factory, SessionCipher(ring))
+
+    async def user_with(*, session: bool, source: bool, paused: bool = False) -> int:
+        user = await _make_user(factory)
+        if source:
+            source_id, _ = await _make_source(factory, user)
+            if paused:
+                await _pause_source(factory, user, source_id)
+        if session:
+            await sessions.save(user, "string-session-" + secrets.token_urlsafe(8), dc_id=2)
+        return user
+
+    ready = await user_with(session=True, source=True)
+    excluded = {
+        await user_with(session=False, source=True),
+        await user_with(session=True, source=False),
+        await user_with(session=True, source=True, paused=True),
+    }
+    store = _listener_store(factory)
+    shards = [set(await store.candidates(index, 3)) for index in range(3)]
+    assert ready in shards[ready % 3]
+    assert sum(ready in shard for shard in shards) == 1  # exactly one shard serves a user
+    assert not excluded & set().union(*shards)
+    with pytest.raises(ValueError, match="shard_index"):
+        await store.candidates(3, 3)
+
+
+# --------------------------------------------------------------------------- real Redis
+async def test_outbox_relay_publishes_to_real_redis(
+    factory: SessionFactory, db_settings: Settings
+) -> None:
+    """The production publisher end to end: PostgreSQL outbox -> Taskiq -> Redis list.
+
+    Uses its own queue name, so the real queue is never touched; the list is deleted afterwards.
+    """
+    from redis.asyncio import Redis
+
+    from polytranslate.jobs.outbox import TaskiqPublisher, redis_broker
+
+    url = db_settings.redis_url().get_secret_value()
+    queue = "polytranslate-it-" + secrets.token_hex(4)
+    broker = redis_broker(url, queue_name=queue)
+    redis = Redis.from_url(url)
+    store = _listener_store(factory)
+    job_id = await _make_job(factory, store)
+    try:
+        await broker.startup()
+        relay = OutboxRelay(factory, TaskiqPublisher(broker), config=RelayConfig(batch=1000))
+        assert (await relay.run_once()).published >= 1
+        assert (await _job(factory, job_id)).status is OutboxStatus.DISPATCHED
+
+        messages = []
+        while (raw := await redis.rpop(queue)) is not None:
+            messages.append(json.loads(raw))
+        mine = [m for m in messages if m["args"] == [job_id]]
+        assert len(mine) == 1
+        [message] = mine
+        assert message["task_name"] == kinds.TRANSLATE_MESSAGE
+        assert message["kwargs"] == {}
+        # Only the row id travels through Redis: no text, no payload, no secrets (ADR-0003).
+        assert "hello" not in json.dumps(message)
+    finally:
+        await redis.delete(queue)
+        await redis.aclose()
+        await broker.shutdown()
