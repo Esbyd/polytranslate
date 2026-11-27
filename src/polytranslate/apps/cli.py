@@ -9,6 +9,8 @@
 * ``polytranslate listener``     - Telegram listener service (ADR-0011)
 * ``polytranslate relay``        - outbox relay service (ADR-0003)
 * ``polytranslate translator``   - translation worker service (ADR-0012)
+* ``polytranslate deliverer``    - delivery worker service (Phase 6)
+* ``polytranslate bot``          - conversation bot, long polling (Phase 7)
 """
 
 from __future__ import annotations
@@ -80,6 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("relay", help="run the outbox relay service (ADR-0003)")
     sub.add_parser("translator", help="run the translation worker service (ADR-0012)")
     sub.add_parser("deliverer", help="run the delivery worker service (Phase 6)")
+    sub.add_parser("bot", help="run the conversation bot, long polling (Phase 7)")
     return parser
 
 
@@ -264,7 +267,7 @@ def _cmd_telegram(settings: Settings, args: argparse.Namespace) -> int:
     )
 
 
-_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator", "deliverer"})
+_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator", "deliverer", "bot"})
 
 
 def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
@@ -284,6 +287,8 @@ def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
         return asyncio.run(services.run_relay(settings))
     if command == "deliverer":
         return asyncio.run(services.run_deliverer(settings))
+    if command == "bot":
+        return asyncio.run(services.run_bot(settings))
     return asyncio.run(services.run_translator(settings))
 
 

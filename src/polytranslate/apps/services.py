@@ -221,3 +221,39 @@ async def run_deliverer(settings: Settings) -> int:
             await bot.aclose()
         await engine.dispose()
     return 0
+
+
+async def run_bot(settings: Settings) -> int:
+    """The conversation bot (Phase 7), long polling. Run exactly one replica: login flows and
+    pending answers live in this process's memory (ADR-0010)."""
+    if settings.bot_token is None:
+        log.error("bot_not_configured", missing="BOT_TOKEN")
+        return 2
+    # Imported lazily: only this service runs the aiogram dispatcher.
+    from polytranslate.bot.aiogram_app import AiogramMessenger, run_polling  # noqa: PLC0415
+    from polytranslate.bot.wiring import BotConfigError, build_controller  # noqa: PLC0415
+    from polytranslate.core.errors import KeyRingError  # noqa: PLC0415
+    from polytranslate.delivery.aiogram_bot import AiogramBot  # noqa: PLC0415
+
+    bot = AiogramBot(settings.bot_token.get_secret_value())
+    engine = create_engine(settings)
+    app = None
+    try:
+        try:
+            app = await build_controller(
+                settings, create_session_factory(engine), AiogramMessenger(bot.client), bot
+            )
+        except (BotConfigError, KeyRingError) as exc:
+            # An expected setup problem: the reason names the setting, a traceback adds nothing.
+            log.error("bot_not_configured", reason=str(exc))  # noqa: TRY400
+            return 2
+        log.info("bot_started", admins=len(settings.admin_ids))
+        await run_polling(bot.client, app.controller, _stop_event())
+    finally:
+        if app is not None:
+            with contextlib.suppress(Exception):
+                await app.aclose()
+        with contextlib.suppress(Exception):
+            await bot.aclose()
+        await engine.dispose()
+    return 0

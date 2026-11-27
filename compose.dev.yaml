@@ -13,6 +13,17 @@ services:
     volumes:
       - ./src:/app/src:ro
 
+  bot:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+
   app-check:
     image: polytranslate:dev
     build:

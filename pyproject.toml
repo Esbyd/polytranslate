@@ -68,6 +68,8 @@ ignore = [
 "src/polytranslate/apps/listener_smoke.py" = ["T201"]
 "src/polytranslate/apps/delivery_smoke.py" = ["T201"]
 "src/polytranslate/core/logging.py" = ["A005"]
+# Persian interface texts: Arabic-script letters and digits are intended, not look-alikes.
+"src/polytranslate/bot/i18n.py" = ["RUF001"]
 # Frozen Alembic revisions keep Alembic's rendered layout (ADR-0009).
 "src/polytranslate/db/migrations/versions/*.py" = ["E501"]
 

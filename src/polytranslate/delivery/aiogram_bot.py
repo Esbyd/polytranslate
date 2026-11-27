@@ -112,6 +112,11 @@ class AiogramBot:
     ) -> None:
         self._bot = Bot(token, session=session or AiohttpSession(timeout=timeout_s))
 
+    @property
+    def client(self) -> Bot:
+        """The underlying aiogram bot, shared with the conversation bot (Phase 7)."""
+        return self._bot
+
     async def send_text(
         self, chat_id: int, text: str, *, topic_id: int | None = None, reply_to: int | None = None
     ) -> int:

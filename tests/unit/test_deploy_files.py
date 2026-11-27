@@ -74,6 +74,17 @@ def test_session_keys_reach_only_app_services() -> None:
     assert "session_keys" in base["x-app"]["secrets"]
 
 
+def test_bot_runs_as_a_single_replica() -> None:
+    """Login flows and pending answers live in the bot's memory (ADR-0010): never scale it."""
+    base = _load("compose.yaml")["services"]["bot"]
+    assert base["command"] == ["bot"]
+    assert base["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    for name in COMPOSE_FILES:
+        spec = _load(name).get("services", {}).get("bot", {})
+        assert spec.get("deploy", {}).get("replicas", 1) == 1, name
+        assert "scale" not in spec, name
+
+
 def test_redis_conf_holds_no_secret() -> None:
     conf = (ROOT / "docker" / "redis" / "redis.conf").read_text(encoding="utf-8")
     directives = [line.strip().lower() for line in conf.splitlines()]

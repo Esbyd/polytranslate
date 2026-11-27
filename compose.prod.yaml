@@ -47,6 +47,19 @@ services:
         limits:
           memory: 256m
 
+  bot:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      replicas: 1  # login flows live in memory (ADR-0010)
+      resources:
+        limits:
+          memory: 256m
+
   app-check:
     <<: *hardening
     image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}

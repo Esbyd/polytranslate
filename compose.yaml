@@ -7,7 +7,8 @@
 #   * PostgreSQL and Redis publish NO ports and live only on the internal "data" network.
 #   * Credentials come from files in ./secrets (create them with `polytranslate gen-secrets`),
 #     never from .env or this file.
-# Application services (bot, listener, workers, relay, scheduler) are added in later phases.
+# Application services are added phase by phase (bot: Phase 7; listener, workers, relay and
+# scheduler follow).
 
 name: polytranslate
 
@@ -84,6 +85,20 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+
+  # Conversation bot (Phase 7), long polling. Exactly ONE replica: login flows and pending
+  # answers live in the process's memory (ADR-0010). Never scale this service.
+  bot:
+    <<: *app
+    command: ["bot"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   # Phase 1 smoke check: validates config and connectivity, then exits 0.
   app-check:
