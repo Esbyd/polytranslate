@@ -12,6 +12,7 @@ from polytranslate.apps import delivery_smoke as smoke
 from polytranslate.delivery import bot as api
 from polytranslate.delivery.bot import DeliveryError
 from polytranslate.delivery.ratelimit import SendLimiter
+from polytranslate.delivery.render import TEXT_LIMIT, SourceInfo
 from polytranslate.delivery.worker import DeliveryConfig, DeliveryWorker
 from tests.unit.test_delivery_worker import FakeBot, _admin_state
 
@@ -115,17 +116,15 @@ async def test_unknown_chat_that_accepts_messages_fails(
 def test_long_text_needs_several_parts() -> None:
     from polytranslate.delivery.render import render_parts, utf16_len
 
-    parts = render_parts(
-        smoke.LONG, lang="en", source=_source(), tg_message_id=1, limit=smoke.TEXT_LIMIT
-    )
+    parts = render_parts(smoke.LONG, lang="en", source=_source(), tg_message_id=1, limit=TEXT_LIMIT)
     assert len(parts) >= smoke.MIN_LONG_PARTS
-    assert all(utf16_len(part) <= smoke.TEXT_LIMIT for part in parts)
+    assert all(utf16_len(part) <= TEXT_LIMIT for part in parts)
 
 
-def _source() -> smoke.SourceInfo:
+def _source() -> SourceInfo:
     from polytranslate.db.models import ChatKind
 
-    return smoke.SourceInfo(GROUP, ChatKind.SUPERGROUP, smoke.TITLE, None, False)
+    return SourceInfo(GROUP, ChatKind.SUPERGROUP, smoke.TITLE, None, False)
 
 
 def test_missing_token_exits_with_2(monkeypatch: pytest.MonkeyPatch) -> None:

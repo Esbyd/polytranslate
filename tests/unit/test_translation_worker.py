@@ -14,13 +14,13 @@ from structlog.testing import capture_logs
 
 from polytranslate.db.models import OutboxStatus, TranslationStatus
 from polytranslate.jobs import kinds
+from polytranslate.jobs.outcome import JobOutcome
 from polytranslate.jobs.retry import RetryPolicy
 from polytranslate.translation.base import CostUnit, Price, ProviderError
 from polytranslate.translation.gateway import GatewayResult, TranslationGateway
 from polytranslate.translation.providers import MockProvider
 from polytranslate.translation.quota import QuotaLimits, UsageTotals
 from polytranslate.translation.worker import (
-    JobOutcome,
     JobRef,
     TranslationContext,
     TranslationWorker,

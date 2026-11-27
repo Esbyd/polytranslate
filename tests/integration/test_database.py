@@ -692,10 +692,11 @@ async def test_translation_worker_with_database(factory: SessionFactory) -> None
         UserQuota,
         UserTargetLanguage,
     )
+    from polytranslate.jobs.outcome import JobOutcome
     from polytranslate.translation.gateway import GatewayResult, TranslationGateway
     from polytranslate.translation.providers import MockProvider
     from polytranslate.translation.store import DbTranslationStore
-    from polytranslate.translation.worker import JobOutcome, TranslationWorker
+    from polytranslate.translation.worker import TranslationWorker
 
     listener = _listener_store(factory)
     user = await _make_user(factory)

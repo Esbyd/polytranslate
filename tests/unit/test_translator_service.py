@@ -11,7 +11,7 @@ from taskiq import InMemoryBroker
 from polytranslate.apps import cli, services
 from polytranslate.core.config import Settings
 from polytranslate.jobs import kinds
-from polytranslate.translation.worker import JobOutcome
+from polytranslate.jobs.outcome import JobOutcome
 
 
 class _RecordingWorker:

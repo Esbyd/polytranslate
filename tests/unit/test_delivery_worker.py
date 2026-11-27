@@ -199,7 +199,7 @@ class FakeStore:
         can_manage_topics: bool | None = None,
         tg_chat_id: int | None = None,
     ) -> bool:
-        changes = {
+        changes: dict[str, object] = {
             key: value
             for key, value in {
                 "bot_status": bot_status,
@@ -273,7 +273,7 @@ def _worker(store: FakeStore, bot: FakeBot, **config: object) -> DeliveryWorker:
     values: dict[str, object] = {"retry": FAST_RETRY, "max_attempts": 3}
     values.update(config)
     return DeliveryWorker(
-        store,  # type: ignore[arg-type]
+        store,
         bot,
         SendLimiter(),
         config=DeliveryConfig(**values),  # type: ignore[arg-type]
@@ -481,7 +481,7 @@ async def test_one_bad_destination_does_not_hold_up_another() -> None:
 
 
 async def test_check_destination_reports_topic_rights() -> None:
-    result = await check_destination(FakeBot(_admin_state(can_manage_topics=False)), GROUP_CHAT)  # type: ignore[arg-type]
+    result = await check_destination(FakeBot(_admin_state(can_manage_topics=False)), GROUP_CHAT)
     assert result.bot_status is BotStatus.OK
     assert result.is_forum
     assert not result.uses_topics
@@ -491,13 +491,13 @@ async def test_check_destination_lets_temporary_errors_through() -> None:
     bot = FakeBot()
     bot.fail["inspect"] = [_error(api.NETWORK, retryable=True)]
     with pytest.raises(DeliveryError):
-        await check_destination(bot, GROUP_CHAT)  # type: ignore[arg-type]
+        await check_destination(bot, GROUP_CHAT)
 
 
 async def test_unknown_chat_is_removed() -> None:
     bot = FakeBot()
     bot.fail["inspect"] = [_error(api.CHAT_NOT_FOUND)]
-    result = await check_destination(bot, GROUP_CHAT)  # type: ignore[arg-type]
+    result = await check_destination(bot, GROUP_CHAT)
     assert result.bot_status is BotStatus.REMOVED
     assert result.reason is CheckReason.CHAT_NOT_FOUND
 
@@ -542,7 +542,7 @@ async def test_slow_send_slot_becomes_a_retry() -> None:
     limiter = SendLimiter(per_chat_per_minute=1, max_wait_s=5.0, sleep=no_sleep)
     await limiter.acquire(GROUP_CHAT)  # the only slot of this minute is already used
     worker = DeliveryWorker(
-        store,  # type: ignore[arg-type]
+        store,
         bot,
         limiter,
         config=DeliveryConfig(retry=FAST_RETRY),
