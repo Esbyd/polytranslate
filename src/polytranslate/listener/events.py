@@ -8,13 +8,14 @@ Chat ids are Telethon "marked" peer ids (``-100...`` for channels and supergroup
 from __future__ import annotations
 
 import enum
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 from polytranslate.core.errors import PolyTranslateError
 from polytranslate.db.models import ChatKind
+from polytranslate.domain.media import MediaInfo
 
 
 class ListenerConnectionError(PolyTranslateError):
@@ -36,10 +37,18 @@ class IncomingMessage:
     chat_id: int
     message_id: int
     date: datetime
-    text: str | None = None
+    text: str | None = None  # message text, or the caption of a media message
     has_media: bool = False
     grouped_id: int | None = None
     is_forward: bool = False
+    # Phase 8: the photo/video/file metadata (None for text, link previews, polls, ...).
+    media: MediaInfo | None = None
+    # Telegram's per-message ``noforwards`` flag; a protected chat sets it on every message.
+    is_protected: bool = False
+
+    def __post_init__(self) -> None:
+        if self.media is not None and not self.has_media:
+            raise ValueError("a message with media metadata must have has_media=True")
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +98,12 @@ class ListenerClient(Protocol):
 
     async def wait_disconnected(self) -> None:
         """Return (or raise) once the connection is gone for good."""
+
+    async def download(self, source: SourceRef, message_id: int) -> AsyncIterator[bytes] | None:
+        """The media file of one message as chunks; None when the message or media is gone.
+
+        Phase 8 (FR-036). Network trouble raises :class:`ListenerConnectionError`, as above.
+        """
 
     async def stop(self) -> None: ...
 

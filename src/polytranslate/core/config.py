@@ -110,6 +110,19 @@ class Settings(BaseSettings):
     delivery_max_wait_s: float = Field(default=30.0, ge=0, le=300)
     delivery_worker_concurrency: int = Field(default=8, ge=1, le=256)
     topic_name_template: str = "{title}"  # FR-021: {title} and {username} only
+
+    # --- media (Phase 8, FR-036, C-11, DEC-04) --------------------------------
+    # Larger media is not reposted; the translated caption still goes out. The Bot API
+    # accepts at most 50 MB per upload, so a higher value is capped there.
+    media_max_bytes: int = Field(default=50_000_000, ge=1, le=50_000_000)
+    # Shared volume of the listener (writes), the deliverer (reads) and the janitor (deletes).
+    media_dir: Path = Path("/var/lib/polytranslate/media")
+    # A downloaded file is kept at most this long (DEC-04, S-12); then the janitor removes it.
+    media_ttl_s: int = Field(default=24 * 3600, ge=60, le=30 * 24 * 3600)
+    media_download_attempts: int = Field(default=3, ge=1, le=10)
+    # --- retention and cleanup (NFR-015, DEC-04) --------------------------------
+    message_retention_days: int = Field(default=30, ge=1, le=3650)
+    cleanup_every_s: float = Field(default=300.0, ge=10, le=86_400)
     # --- default usage limits per user, UTC day / month (DEC-05, P0-03) ------
     quota_daily_count: int | None = Field(default=None, ge=0)
     quota_monthly_count: int | None = Field(default=None, ge=0)

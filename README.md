@@ -56,6 +56,10 @@ exits with code 0. Run the test suite, including integration tests, inside the n
 docker compose -f compose.yaml -f compose.dev.yaml run --rm -e PT_INTEGRATION=1 tools pytest
 ```
 
+The `tools` container also starts a local LibreTranslate server (`libretranslate` service, dev
+only, en/de/fa models) for the live engine tests. Its first start downloads about 600 MB of
+models into the `lt_models` volume; later runs reuse them.
+
 Production:
 
 ```

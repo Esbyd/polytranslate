@@ -8,6 +8,7 @@ of edited messages and deleted sources.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 import pytest
@@ -15,7 +16,7 @@ from structlog.testing import capture_logs
 
 from polytranslate.db.models import BotStatus, ChatKind, DeliveryStatus, OutboxStatus
 from polytranslate.delivery import bot as api
-from polytranslate.delivery.bot import ChatState, DeliveryError, MemberStatus
+from polytranslate.delivery.bot import ChatState, DeliveryError, MediaUpload, MemberStatus
 from polytranslate.delivery.destinations import CheckReason, CheckResult, check_destination
 from polytranslate.delivery.ratelimit import SendLimiter
 from polytranslate.delivery.render import CORRECTION_MARK, SourceInfo, render_parts
@@ -114,12 +115,22 @@ class Sent:
     reply_to: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class MediaSent:
+    chat_id: int
+    items: tuple[MediaUpload, ...]
+    caption: str | None
+    topic_id: int | None
+    reply_to: int | None
+
+
 class FakeBot:
     """Records every Bot API call; ``fail[op]`` is a queue of errors (None = succeed)."""
 
     def __init__(self, state: ChatState | None = None) -> None:
         self.state = state or _admin_state()
         self.sent: list[Sent] = []
+        self.media: list[MediaSent] = []
         self.created: list[tuple[int, str]] = []
         self.renamed: list[tuple[int, int, str]] = []
         self.inspected: list[int] = []
@@ -140,6 +151,21 @@ class FakeBot:
         self._message_id += 1
         self.sent.append(Sent(chat_id, text, topic_id, reply_to))
         return self._message_id
+
+    async def send_media(
+        self,
+        chat_id: int,
+        items: Sequence[MediaUpload],
+        *,
+        caption: str | None = None,
+        topic_id: int | None = None,
+        reply_to: int | None = None,
+    ) -> int:
+        self._maybe_fail("media")
+        first = self._message_id + 1
+        self._message_id += len(items)
+        self.media.append(MediaSent(chat_id, tuple(items), caption, topic_id, reply_to))
+        return first
 
     async def create_topic(self, chat_id: int, name: str) -> int:
         self._maybe_fail("create")

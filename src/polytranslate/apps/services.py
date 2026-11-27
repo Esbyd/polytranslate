@@ -4,6 +4,7 @@
     polytranslate relay
     polytranslate translator
     polytranslate deliverer
+    polytranslate janitor
 
 The relay publishes each job kind to its own Redis queue; the translator and the deliverer each
 listen on one. All stop cleanly on SIGTERM / SIGINT (``docker compose stop``), releasing their
@@ -26,7 +27,14 @@ from polytranslate.delivery.worker import DeliveryConfig, DeliveryWorker
 from polytranslate.jobs import kinds
 from polytranslate.jobs.outbox import OutboxRelay, RoutingPublisher, TaskiqPublisher, redis_broker
 from polytranslate.listener.store import DbListenerStore
-from polytranslate.listener.worker import ShardSupervisor, UserListener, new_owner_id
+from polytranslate.listener.worker import (
+    ListenerConfig,
+    ShardSupervisor,
+    UserListener,
+    new_owner_id,
+)
+from polytranslate.media.janitor import DbJanitorStore, Janitor, JanitorConfig
+from polytranslate.media.storage import MediaStorage
 from polytranslate.security.crypto import SessionCipher
 from polytranslate.translation.factory import build_gateway, default_limits
 from polytranslate.translation.store import DbTranslationStore
@@ -44,6 +52,37 @@ def _stop_event() -> asyncio.Event:
     return stop
 
 
+def listener_config(settings: Settings) -> ListenerConfig:
+    return ListenerConfig(
+        media_max_bytes=settings.media_max_bytes,
+        media_ttl_s=settings.media_ttl_s,
+        media_attempts=settings.media_download_attempts,
+    )
+
+
+def janitor_config(settings: Settings) -> JanitorConfig:
+    return JanitorConfig(
+        media_ttl_s=settings.media_ttl_s,
+        retention_days=settings.message_retention_days,
+        every_s=settings.cleanup_every_s,
+    )
+
+
+async def run_janitor(settings: Settings) -> int:
+    """TTL cleanup of temporary media and old pipeline rows (DEC-04, NFR-015)."""
+    engine = create_engine(settings)
+    try:
+        janitor = Janitor(
+            DbJanitorStore(create_session_factory(engine)),
+            MediaStorage(settings.media_dir),
+            janitor_config(settings),
+        )
+        await janitor.run(_stop_event())
+    finally:
+        await engine.dispose()
+    return 0
+
+
 async def run_listener(settings: Settings, *, shard_index: int, shard_count: int) -> int:
     if settings.telegram_api_id is None or settings.telegram_api_hash is None:
         log.error("listener_not_configured", missing="TELEGRAM_API_ID/TELEGRAM_API_HASH")
@@ -56,14 +95,25 @@ async def run_listener(settings: Settings, *, shard_index: int, shard_count: int
     cipher = SessionCipher(settings.key_ring())
     engine = create_engine(settings)
     try:
-        store = DbListenerStore(create_session_factory(engine), cipher)
+        store = DbListenerStore(
+            create_session_factory(engine), cipher, media_max_bytes=settings.media_max_bytes
+        )
         client_factory = telethon_listener_factory(
             settings.telegram_api_id, settings.telegram_api_hash.get_secret_value()
         )
         owner = new_owner_id()
+        config = listener_config(settings)
+        storage = MediaStorage(settings.media_dir)
 
         def make_listener(user_id: int) -> UserListener:
-            return UserListener(user_id, store=store, client_factory=client_factory, owner=owner)
+            return UserListener(
+                user_id,
+                store=store,
+                client_factory=client_factory,
+                owner=owner,
+                config=config,
+                storage=storage,
+            )
 
         supervisor = ShardSupervisor(
             store, make_listener, shard_index=shard_index, shard_count=shard_count
@@ -205,6 +255,7 @@ async def run_deliverer(settings: Settings) -> int:
             bot,
             send_limiter(settings),
             config=delivery_config(settings),
+            storage=MediaStorage(settings.media_dir),  # Phase 8: reads the shared media volume
         )
         register_delivery_tasks(broker, worker)
         receiver = Receiver(

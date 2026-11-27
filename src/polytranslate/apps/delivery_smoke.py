@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Final
 from polytranslate.core.config import get_settings
 from polytranslate.db.models import BotStatus, ChatKind, DeliveryStatus, OutboxStatus
 from polytranslate.delivery import bot as api
-from polytranslate.delivery.bot import BotApi, ChatState, DeliveryError
+from polytranslate.delivery.bot import BotApi, ChatState, DeliveryError, MediaUpload
 from polytranslate.delivery.destinations import CheckResult, check_destination
 from polytranslate.delivery.ratelimit import SendLimiter
 from polytranslate.delivery.render import TEXT_LIMIT, SourceInfo
@@ -310,6 +310,21 @@ class CountingBot:
     ) -> int:
         message_id = await self._inner.send_text(
             chat_id, text, topic_id=topic_id, reply_to=reply_to
+        )
+        self.sends += 1
+        return message_id
+
+    async def send_media(
+        self,
+        chat_id: int,
+        items: Sequence[MediaUpload],
+        *,
+        caption: str | None = None,
+        topic_id: int | None = None,
+        reply_to: int | None = None,
+    ) -> int:
+        message_id = await self._inner.send_media(
+            chat_id, items, caption=caption, topic_id=topic_id, reply_to=reply_to
         )
         self.sends += 1
         return message_id

@@ -83,6 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("translator", help="run the translation worker service (ADR-0012)")
     sub.add_parser("deliverer", help="run the delivery worker service (Phase 6)")
     sub.add_parser("bot", help="run the conversation bot, long polling (Phase 7)")
+    sub.add_parser("janitor", help="run the media / retention cleanup service (Phase 8)")
     return parser
 
 
@@ -267,7 +268,9 @@ def _cmd_telegram(settings: Settings, args: argparse.Namespace) -> int:
     )
 
 
-_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator", "deliverer", "bot"})
+_SERVICE_COMMANDS: Final = frozenset(
+    {"listener", "relay", "translator", "deliverer", "bot", "janitor"}
+)
 
 
 def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
@@ -289,6 +292,8 @@ def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
         return asyncio.run(services.run_deliverer(settings))
     if command == "bot":
         return asyncio.run(services.run_bot(settings))
+    if command == "janitor":
+        return asyncio.run(services.run_janitor(settings))
     return asyncio.run(services.run_translator(settings))
 
 

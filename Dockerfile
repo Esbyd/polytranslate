@@ -15,7 +15,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN groupadd --system --gid 10001 app \
- && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
+ && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
+ # Mount point of the shared media volume (Phase 8). A new named volume copies this owner and
+ # mode, so the unprivileged app user can write to it.
+ && install -d -o app -g app -m 0700 /var/lib/polytranslate/media
 WORKDIR /app
 
 # ------------------------------------------------------------------ builder (prod deps)

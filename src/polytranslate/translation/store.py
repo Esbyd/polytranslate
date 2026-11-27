@@ -143,6 +143,7 @@ class DbTranslationStore:
                 finished_langs=finished,
                 quota_override=await _quota_override(tenant),
                 usage=await _usage_totals(tenant, now),
+                has_media=message.has_media,
             )
 
     async def save_result(
@@ -162,18 +163,7 @@ class DbTranslationStore:
             # None: another worker already finished this language - never bill it twice.
             if translation_id is None:
                 return
-            # Phase 6: the finished translation is delivered by its own job, queued in the same
-            # transaction (ADR-0003); the dedup key keeps it to one job per translation.
-            await tenant.session.execute(
-                pg_insert(OutboxJob)
-                .values(
-                    user_id=ctx.user_id,
-                    kind=kinds.DELIVER_TRANSLATION,
-                    payload={"translation_id": translation_id},
-                    dedup_key=kinds.dedup_key(kinds.DELIVER_TRANSLATION, translation_id),
-                )
-                .on_conflict_do_nothing(index_elements=["dedup_key"])
-            )
+            await _enqueue_delivery(tenant, translation_id)
             if not record_usage:
                 return
             tenant.session.add(
@@ -199,6 +189,31 @@ class DbTranslationStore:
                 tenant, ctx, lang, status, text=None, provider=None, model=None,
                 error_code=error_code[:64],
             )  # fmt: skip
+
+    async def save_media_only(self, ctx: TranslationContext, lang: str) -> None:
+        """Phase 8: a ``done`` row without text, so the delivery reposts the media."""
+        async with tenant_scope(self._factory, ctx.user_id) as tenant:
+            translation_id = await _upsert_translation(
+                tenant, ctx, lang, TranslationStatus.DONE,
+                text=None, provider=None, model=None, error_code=None,
+            )  # fmt: skip
+            if translation_id is not None:
+                await _enqueue_delivery(tenant, translation_id)
+
+
+async def _enqueue_delivery(tenant: Tenant, translation_id: int) -> None:
+    """Phase 6: the finished translation is delivered by its own job, queued in the same
+    transaction (ADR-0003); the dedup key keeps it to one job per translation."""
+    await tenant.session.execute(
+        pg_insert(OutboxJob)
+        .values(
+            user_id=tenant.user_id,
+            kind=kinds.DELIVER_TRANSLATION,
+            payload={"translation_id": translation_id},
+            dedup_key=kinds.dedup_key(kinds.DELIVER_TRANSLATION, translation_id),
+        )
+        .on_conflict_do_nothing(index_elements=["dedup_key"])
+    )
 
 
 async def _upsert_translation(

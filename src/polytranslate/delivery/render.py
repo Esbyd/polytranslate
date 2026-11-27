@@ -19,9 +19,12 @@ from polytranslate.db.models import ChatKind
 from polytranslate.translation.text import split_text
 
 TEXT_LIMIT: Final = 4096  # UTF-16 code units
+CAPTION_LIMIT: Final = 1024  # media captions (Phase 8)
 TOPIC_NAME_LIMIT: Final = 128
 CORRECTION_MARK: Final = "✏️ correction"
 PROTECTED_NOTE: Final = "\U0001f512 protected source: media is not reposted"
+TOO_LARGE_NOTE: Final = "\U0001f4ce media too large to repost"
+UNAVAILABLE_NOTE: Final = "\U0001f4ce media could not be reposted"
 TOPIC_FIELDS: Final = frozenset({"title", "username"})
 _MIN_BODY: Final = 200
 _SHRINK: Final = 0.9
@@ -88,12 +91,26 @@ def source_link(source: SourceInfo, tg_message_id: int) -> str | None:
     return None  # basic groups have no message links
 
 
-def _footer(source: SourceInfo, tg_message_id: int, *, has_media: bool) -> str:
+def _footer(
+    source: SourceInfo, tg_message_id: int, *, has_media: bool, media_note: str | None
+) -> str:
     link = source_link(source, tg_message_id)
     lines = [f"↗ {link}" if link else f"↗ {_clip(display_name(source), 128)}"]
-    if has_media and source.is_protected:
+    if media_note:
+        lines.append(media_note)  # Phase 8: why the media is missing
+    elif has_media and source.is_protected:
         lines.append(PROTECTED_NOTE)  # P0-08
     return "\n".join(lines)
+
+
+def source_footer(source: SourceInfo, tg_message_id: int, *, media_note: str | None) -> str:
+    """Caption or text of a media-only message: the source link and, if any, the media note."""
+    return _footer(source, tg_message_id, has_media=True, media_note=media_note)
+
+
+def caption_label(lang: str) -> str:
+    """Caption of a media message whose translation follows as separate text messages."""
+    return f"[{lang}]"
 
 
 def _header(lang: str, number: int, total: int, *, is_correction: bool) -> str:
@@ -113,13 +130,17 @@ def render_parts(
     tg_message_id: int,
     is_correction: bool = False,
     has_media: bool = False,
+    media_note: str | None = None,
     limit: int = TEXT_LIMIT,
 ) -> list[str]:
-    """The messages to send, in order; empty when there is no text."""
+    """The messages to send, in order; empty when there is no text.
+
+    ``media_note`` replaces the protected-source note: it says why media is not reposted.
+    """
     body = text.strip()
     if not body:
         return []
-    footer = _footer(source, tg_message_id, has_media=has_media)
+    footer = _footer(source, tg_message_id, has_media=has_media, media_note=media_note)
     widest = _header(lang, 999, 999, is_correction=is_correction)
     budget = limit - utf16_len(widest) - 1 - utf16_len(footer) - 2
     if budget < _MIN_BODY:

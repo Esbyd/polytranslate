@@ -99,6 +99,16 @@ class DeliveryStatus(enum.StrEnum):
     SKIPPED = "skipped"
 
 
+class MediaStatus(enum.StrEnum):
+    """Life of one media item (FR-036, DEC-04, revision 0005)."""
+
+    PENDING = "pending"  # allowed, not downloaded yet
+    STORED = "stored"  # downloaded to temporary storage (``storage_path``)
+    DELETED = "deleted"  # the temporary file is gone (delivered or expired, DEC-04)
+    SKIPPED = "skipped"  # never downloaded; the reason is in ``error_code``
+    FAILED = "failed"  # download or upload failed for good
+
+
 class OutboxStatus(enum.StrEnum):
     PENDING = "pending"
     DISPATCHED = "dispatched"
@@ -337,17 +347,33 @@ class Message(Base):
 
 
 class MessageMedia(Base):
+    """Metadata of the one media item of a message version (FR-036).
+
+    Telegram puts at most one media item in a message; an album is several messages that share
+    ``messages.grouped_id``. The file itself lives in temporary storage only between download
+    and delivery (``storage_path``, ``expires_at``; DEC-04). Columns from ``status`` on arrived
+    with revision 0005.
+    """
+
     __tablename__ = "message_media"
 
     id: Mapped[int] = _identity_pk()
     user_id: Mapped[int]
     message_id: Mapped[int]
-    kind: Mapped[str]
+    kind: Mapped[str]  # polytranslate.domain.media.MediaKind
     file_unique_id: Mapped[str]
     size_bytes: Mapped[int | None]
     storage_path: Mapped[str | None]
     expires_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    status: Mapped[MediaStatus] = mapped_column(
+        str_enum(MediaStatus, "media_status"), server_default=MediaStatus.PENDING.value
+    )
+    mime_type: Mapped[str | None]
+    file_name: Mapped[str | None]
+    error_code: Mapped[str | None]  # MediaSkip value or a download/upload error code
+    attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))  # downloads tried
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -356,6 +382,21 @@ class MessageMedia(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint("size_bytes IS NULL OR size_bytes >= 0", name="size_non_negative"),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("kind IN ('photo', 'video', 'document')", name="kind_known"),
+        # A stored file must say where it is and when it expires.
+        CheckConstraint(
+            "status <> 'stored' OR (storage_path IS NOT NULL AND expires_at IS NOT NULL)",
+            name="stored_has_path",
+        ),
+        UniqueConstraint("message_id"),  # one media item per message version
+        UniqueConstraint("user_id", "id"),
+        # TTL cleanup scans files that are still on disk (DEC-04).
+        Index(
+            "ix_message_media_expires_at",
+            "expires_at",
+            postgresql_where=text("storage_path IS NOT NULL"),
+        ),
     )
 
 

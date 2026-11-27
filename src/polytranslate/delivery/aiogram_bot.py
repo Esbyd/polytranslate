@@ -7,7 +7,7 @@ never reach a log or a traceback.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from typing import Final
 
 from aiogram import Bot
@@ -29,11 +29,18 @@ from aiogram.types import (
     ChatMemberAdministrator,
     ChatMemberOwner,
     ChatMemberRestricted,
+    FSInputFile,
+    InputMediaDocument,
+    InputMediaPhoto,
+    InputMediaVideo,
     ReplyParameters,
 )
 
 from polytranslate.delivery import bot as api
-from polytranslate.delivery.bot import ChatState, DeliveryError, MemberStatus
+from polytranslate.delivery.bot import ChatState, DeliveryError, MediaUpload, MemberStatus
+from polytranslate.domain.media import MediaKind
+
+type MediaGroupItem = InputMediaPhoto | InputMediaVideo | InputMediaDocument
 
 # Lower-case fragments of Bot API error descriptions.
 _PHRASES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
@@ -53,6 +60,31 @@ _PHRASES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ),
     (api.CHAT_NOT_FOUND, ("chat not found",)),
 )
+# Phase 8: send rights for media are separate from text rights in Telegram groups.
+_MEDIA_FORBIDDEN: Final = (
+    "send_media_forbidden",
+    "chat_send_photos_forbidden",
+    "chat_send_videos_forbidden",
+    "chat_send_docs_forbidden",
+    "chat_send_media_forbidden",
+    "not enough rights to send photos",
+    "not enough rights to send videos",
+    "not enough rights to send documents",
+    "not enough rights to send media",
+)
+_MEDIA_REJECTED: Final = (
+    "photo_invalid_dimensions",
+    "photo_save_file_invalid",
+    "image_process_failed",
+    "wrong file identifier",
+    "wrong type of the web page content",
+    "failed to get http url content",
+    "file must be non-empty",
+    "video_content_type_invalid",
+    "media_empty",
+    "media_invalid",
+)
+_UPLOAD_TIMEOUT_S: Final = 300  # a 50 MB upload takes far longer than a text send
 
 
 def map_error(exc: TelegramAPIError) -> DeliveryError:  # noqa: PLR0911 - a flat lookup table
@@ -86,6 +118,40 @@ async def _call[T](request: Awaitable[T]) -> T:
         return await request
     except TelegramAPIError as exc:
         raise map_error(exc) from None
+
+
+def map_media_error(exc: TelegramAPIError) -> DeliveryError:
+    """Like :func:`map_error`, plus the refusals that only concern the uploaded files: the
+    worker then sends the translation as text instead (Phase 8)."""
+    description = exc.message.lower()
+    if not isinstance(exc, TelegramRetryAfter | TelegramNetworkError | TelegramServerError):
+        if any(phrase in description for phrase in _MEDIA_FORBIDDEN):
+            return DeliveryError(api.MEDIA_FORBIDDEN, retryable=False)
+        if any(phrase in description for phrase in _MEDIA_REJECTED):
+            return DeliveryError(api.MEDIA_REJECTED, retryable=False)
+    return map_error(exc)
+
+
+async def _call_media[T](request: Awaitable[T]) -> T:
+    try:
+        return await request
+    except TelegramAPIError as exc:
+        raise map_media_error(exc) from None
+    except FileNotFoundError:
+        raise DeliveryError(api.MEDIA_MISSING, retryable=False) from None
+
+
+def _input_file(item: MediaUpload) -> FSInputFile:
+    return FSInputFile(item.path, filename=item.file_name or None)
+
+
+def _album_item(item: MediaUpload, caption: str | None) -> MediaGroupItem:
+    media = _input_file(item)
+    if item.kind is MediaKind.PHOTO:
+        return InputMediaPhoto(media=media, caption=caption)
+    if item.kind is MediaKind.VIDEO:
+        return InputMediaVideo(media=media, caption=caption, supports_streaming=True)
+    return InputMediaDocument(media=media, caption=caption)
 
 
 def _can_send(chat: ChatFullInfo, member: object) -> bool:
@@ -131,6 +197,61 @@ class AiogramBot:
             )
         )
         return message.message_id
+
+    async def send_media(
+        self,
+        chat_id: int,
+        items: Sequence[MediaUpload],
+        *,
+        caption: str | None = None,
+        topic_id: int | None = None,
+        reply_to: int | None = None,
+    ) -> int:
+        if not items:
+            raise ValueError("send_media needs at least one item")
+        reply = (
+            None
+            if reply_to is None
+            else ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+        )
+        timeout = _UPLOAD_TIMEOUT_S
+        if len(items) > 1:
+            messages = await _call_media(
+                self._bot.send_media_group(
+                    chat_id=chat_id,
+                    media=[
+                        _album_item(item, caption if n == 0 else None)
+                        for n, item in enumerate(items)
+                    ],
+                    message_thread_id=topic_id,
+                    reply_parameters=reply, request_timeout=timeout,
+                )
+            )  # fmt: skip
+            return messages[0].message_id
+        item = items[0]
+        media = _input_file(item)
+        if item.kind is MediaKind.PHOTO:
+            sent = await _call_media(
+                self._bot.send_photo(
+                    chat_id=chat_id, photo=media, caption=caption, message_thread_id=topic_id,
+                    reply_parameters=reply, request_timeout=timeout,
+                )
+            )  # fmt: skip
+        elif item.kind is MediaKind.VIDEO:
+            sent = await _call_media(
+                self._bot.send_video(
+                    chat_id=chat_id, video=media, caption=caption, supports_streaming=True,
+                    message_thread_id=topic_id, reply_parameters=reply, request_timeout=timeout,
+                )
+            )  # fmt: skip
+        else:
+            sent = await _call_media(
+                self._bot.send_document(
+                    chat_id=chat_id, document=media, caption=caption, message_thread_id=topic_id,
+                    reply_parameters=reply, request_timeout=timeout,
+                )
+            )  # fmt: skip
+        return sent.message_id
 
     async def create_topic(self, chat_id: int, name: str) -> int:
         topic = await _call(self._bot.create_forum_topic(chat_id=chat_id, name=name))

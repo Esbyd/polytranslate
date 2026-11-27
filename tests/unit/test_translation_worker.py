@@ -77,6 +77,7 @@ class FakeStore:
     results: dict[str, GatewayResult] = field(default_factory=dict)
     usage: list[str] = field(default_factory=list)
     statuses: dict[str, tuple[TranslationStatus, str]] = field(default_factory=dict)
+    media_only: list[str] = field(default_factory=list)
     job_events: list[tuple[str, str]] = field(default_factory=list)
     retry_delays: list[float] = field(default_factory=list)
 
@@ -106,6 +107,9 @@ class FakeStore:
         self, ctx: TranslationContext, lang: str, status: TranslationStatus, error_code: str
     ) -> None:
         self.statuses[lang] = (status, error_code)
+
+    async def save_media_only(self, ctx: TranslationContext, lang: str) -> None:
+        self.media_only.append(lang)
 
     async def complete_job(self, job_id: int) -> bool:
         self.job_events.append(("complete", ""))

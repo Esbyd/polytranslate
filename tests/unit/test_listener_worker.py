@@ -7,15 +7,17 @@ reconnect backoff run exactly as in production.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from structlog.testing import capture_logs
 
-from polytranslate.db.models import ChatKind
+from polytranslate.db.models import ChatKind, MediaStatus
 from polytranslate.db.pipeline import IngestOutcome, IngestResult, LeaseLostError
+from polytranslate.domain.media import MediaFailure, MediaJob, MediaSkip
 from polytranslate.jobs.retry import RetryPolicy
 from polytranslate.listener.events import (
     EventHandler,
@@ -31,6 +33,7 @@ from polytranslate.listener.worker import (
     UserListener,
     new_owner_id,
 )
+from polytranslate.media.storage import MediaStorage
 from polytranslate.telegram.auth import SessionInvalidError
 
 # Built by concatenation so these test values never look like real credentials.
@@ -85,6 +88,10 @@ class FakeStore:
     released: list[tuple[int, str, int]] = field(default_factory=list)
     invalid: list[int] = field(default_factory=list)
     records: list[tuple[str, int | None, tuple[int, ...]]] = field(default_factory=list)
+    media_jobs: list[MediaJob] = field(default_factory=list)
+    stored: list[tuple[int, str, int]] = field(default_factory=list)
+    failed: list[tuple[int, str, MediaStatus | None]] = field(default_factory=list)
+    stored_accepted: bool = True
 
     async def acquire(self, user_id: int, owner: str, ttl_s: float) -> int | None:
         if not self.lease_free:
@@ -144,6 +151,34 @@ class FakeStore:
             raise self.candidates_error
         return [uid for uid in self.candidate_ids if uid % shard_count == shard_index]
 
+    # --- media (Phase 8) ---
+    async def pending_media(self, user_id: int, limit: int) -> list[MediaJob]:
+        return list(self.media_jobs[:limit])
+
+    async def media_stored(
+        self, user_id: int, token: int, media_id: int, *, path: str, size_bytes: int, ttl_s: int
+    ) -> bool:
+        self.media_jobs = [j for j in self.media_jobs if j.media_id != media_id]
+        self.stored.append((media_id, path, size_bytes))
+        return self.stored_accepted
+
+    async def media_failed(
+        self, user_id: int, token: int, media_id: int, code: str, *, status: MediaStatus | None
+    ) -> None:
+        self.failed.append((media_id, code, status))
+        if status is None:  # retried later, one attempt more
+            self.media_jobs = [
+                replace(j, attempts=j.attempts + 1) if j.media_id == media_id else j
+                for j in self.media_jobs
+            ]
+        else:
+            self.media_jobs = [j for j in self.media_jobs if j.media_id != media_id]
+
+
+async def _chunks(parts: list[bytes]) -> AsyncIterator[bytes]:
+    for part in parts:
+        yield part
+
 
 @dataclass
 class FakeTelegram:
@@ -151,6 +186,10 @@ class FakeTelegram:
     start_errors: list[Exception] = field(default_factory=list)
     clients: list[FakeClient] = field(default_factory=list)
     history_calls: list[int] = field(default_factory=list)
+    # media files by (chat id, message id); a missing key means the message is gone
+    media: dict[tuple[int, int], list[bytes]] = field(default_factory=dict)
+    download_errors: list[Exception] = field(default_factory=list)
+    downloads: list[tuple[int, int]] = field(default_factory=list)
 
     def factory(self, session: str) -> FakeClient:
         client = FakeClient(self, session)
@@ -176,6 +215,13 @@ class FakeClient:
         missed = self.server.history.get(source.tg_chat_id, [])
         return [m for m in missed if m.message_id > source.last_message_id][:limit]
 
+    async def download(self, source: SourceRef, message_id: int) -> AsyncIterator[bytes] | None:
+        self.server.downloads.append((source.tg_chat_id, message_id))
+        if self.server.download_errors:
+            raise self.server.download_errors.pop(0)
+        parts = self.server.media.get((source.tg_chat_id, message_id))
+        return None if parts is None else _chunks(parts)
+
     async def wait_disconnected(self) -> None:
         await self.gone.wait()
 
@@ -196,10 +242,18 @@ async def eventually(check: Callable[[], bool], limit_s: float = 2.0) -> None:
 
 
 def make_listener(
-    store: FakeStore, server: FakeTelegram, config: ListenerConfig = CFG
+    store: FakeStore,
+    server: FakeTelegram,
+    config: ListenerConfig = CFG,
+    storage: MediaStorage | None = None,
 ) -> UserListener:
     return UserListener(
-        USER, store=store, client_factory=server.factory, owner=OWNER, config=config
+        USER,
+        store=store,
+        client_factory=server.factory,
+        owner=OWNER,
+        config=config,
+        storage=storage,
     )
 
 
@@ -522,3 +576,107 @@ async def test_supervisor_run_stops_on_event() -> None:
     stop.set()
     await asyncio.wait_for(runner, 1.0)
     assert supervisor.tasks == {}
+
+
+# --------------------------------------------------------------------------- media (Phase 8)
+JOB = MediaJob(media_id=21, user_source_id=1, tg_message_id=11)
+
+
+def files_in(root: Path) -> list[Path]:
+    return [p for p in root.rglob("*") if p.is_file()]
+
+
+async def run_media(
+    store: FakeStore,
+    server: FakeTelegram,
+    storage: MediaStorage,
+    done: Callable[[], bool],
+    config: ListenerConfig = CFG,
+) -> UserListener:
+    listener = make_listener(store, server, config, storage)
+    task = asyncio.create_task(listener.run())
+    await eventually(done)
+    store.lease_valid = False
+    assert await task is ListenerExit.LEASE_LOST
+    return listener
+
+
+async def test_media_is_downloaded_to_the_volume(tmp_path: Path) -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB])
+    server = FakeTelegram(media={(CHAT_A, 11): [b"abc", b"def"]})
+    await run_media(store, server, MediaStorage(tmp_path), lambda: bool(store.stored))
+    assert store.stored == [(21, f"{USER}/21", 6)]
+    assert (tmp_path / str(USER) / "21").read_bytes() == b"abcdef"
+    assert store.failed == []
+
+
+async def test_media_of_a_deleted_message_is_given_up(tmp_path: Path) -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB])
+    server = FakeTelegram()  # no file: the message is gone
+    await run_media(store, server, MediaStorage(tmp_path), lambda: bool(store.failed))
+    assert store.failed == [(21, MediaFailure.SOURCE_GONE, MediaStatus.FAILED)]
+
+
+async def test_media_of_an_inactive_source_is_given_up(tmp_path: Path) -> None:
+    store = FakeStore(
+        sources=[source(1, CHAT_A)], media_jobs=[MediaJob(21, user_source_id=9, tg_message_id=11)]
+    )
+    server = FakeTelegram()
+    await run_media(store, server, MediaStorage(tmp_path), lambda: bool(store.failed))
+    assert store.failed == [(21, MediaFailure.SOURCE_INACTIVE, MediaStatus.FAILED)]
+    assert server.downloads == []
+
+
+async def test_media_over_the_limit_is_skipped(tmp_path: Path) -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB])
+    server = FakeTelegram(media={(CHAT_A, 11): [b"abc", b"def"]})
+    config = replace(CFG, media_max_bytes=4)
+    await run_media(store, server, MediaStorage(tmp_path), lambda: bool(store.failed), config)
+    assert store.failed == [(21, MediaSkip.TOO_LARGE, MediaStatus.SKIPPED)]
+    assert files_in(tmp_path) == []
+
+
+async def test_failed_download_is_retried_then_given_up(tmp_path: Path) -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB])
+    server = FakeTelegram(
+        media={(CHAT_A, 11): [b"x"]},
+        download_errors=[ListenerConnectionError(), ListenerConnectionError()],
+    )
+    config = replace(CFG, media_attempts=2)
+    listener = await run_media(
+        store, server, MediaStorage(tmp_path), lambda: len(store.failed) == 2, config
+    )
+    assert store.failed == [
+        (21, MediaFailure.DOWNLOAD_FAILED, None),  # retried after the reconnect
+        (21, MediaFailure.DOWNLOAD_FAILED, MediaStatus.FAILED),  # attempts used up
+    ]
+    assert listener.connects >= 2
+    assert store.stored == []
+
+
+async def test_file_is_removed_when_the_row_moved_on(tmp_path: Path) -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB], stored_accepted=False)
+    server = FakeTelegram(media={(CHAT_A, 11): [b"abc"]})
+    target = tmp_path / str(USER) / "21"
+    # Wait for the removal before stopping: a stop cancels a removal that has not started yet
+    # (the janitor's orphan sweep covers that case in production).
+    await run_media(
+        store,
+        server,
+        MediaStorage(tmp_path),
+        lambda: bool(store.stored) and not target.exists(),
+    )
+    assert store.stored == [(21, f"{USER}/21", 3)]
+
+
+async def test_without_storage_nothing_is_downloaded() -> None:
+    store = FakeStore(sources=[source(1, CHAT_A)], media_jobs=[JOB])
+    server = FakeTelegram(media={(CHAT_A, 11): [b"abc"]})
+    listener = make_listener(store, server)
+    task = asyncio.create_task(listener.run())
+    client = await connected(listener, server)
+    await client.push(ListenerEvent.new(msg(CHAT_A, 12)))
+    await eventually(lambda: bool(store.records))
+    store.lease_valid = False
+    assert await task is ListenerExit.LEASE_LOST
+    assert server.downloads == []

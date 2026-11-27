@@ -5,7 +5,9 @@ Each language is independent (DEC-03): its own row in ``translations``, its own 
 its own quota check. The worker is idempotent (NFR-009): languages already finished for the
 same message version and settings version are never translated or billed twice.
 
-* no text (media without caption, FR-035) -> ``skipped/no_text``, the engine is not called;
+* no text (media without caption, FR-035) -> the engine is not called; with media the language
+  is marked done without text so the media is still delivered (Phase 8), otherwise
+  ``skipped/no_text``;
 * deleted source message -> ``skipped/source_deleted``;
 * a limit reached (DEC-05) -> ``skipped/quota_<limit>``; near a limit a ``quota_warn`` event is
   logged (the bot message itself comes in Phase 7);
@@ -76,6 +78,7 @@ class TranslationContext:
     finished_langs: frozenset[str]
     quota_override: QuotaLimits
     usage: UsageTotals
+    has_media: bool = False  # Phase 8: a message without text but with media is still delivered
 
 
 class TranslationStore(Protocol):
@@ -98,6 +101,9 @@ class TranslationStore(Protocol):
     async def save_status(
         self, ctx: TranslationContext, lang: str, status: TranslationStatus, error_code: str
     ) -> None: ...
+
+    async def save_media_only(self, ctx: TranslationContext, lang: str) -> None:
+        """Phase 8: mark ``lang`` done without text and queue its delivery (media repost)."""
 
     async def complete_job(self, job_id: int) -> bool: ...
 
@@ -137,7 +143,7 @@ class TranslationWorker:
         self._config = config or WorkerConfig()
         self._clock = clock
 
-    async def handle(self, job_id: int) -> JobOutcome:
+    async def handle(self, job_id: int) -> JobOutcome:  # noqa: PLR0911 - one exit per case
         job = await self._store.load_job(job_id)
         if job is None:
             log.warning("job_missing", job_id=job_id)
@@ -160,6 +166,13 @@ class TranslationWorker:
             return JobOutcome.DONE
 
         pending = [lang for lang in ctx.target_langs if lang not in ctx.finished_langs]
+        if ctx.has_media and not ctx.is_deleted and not normalize_text(ctx.text):
+            # Phase 8: media without caption is still delivered; no engine call, no usage.
+            for lang in pending:
+                await self._store.save_media_only(ctx, lang)
+            await self._store.complete_job(job_id)
+            log.info("media_only", job_id=job_id, languages=len(pending))
+            return JobOutcome.DONE
         skip_code = self._skip_code(ctx)
         if skip_code is not None:
             for lang in pending:

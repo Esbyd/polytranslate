@@ -11,8 +11,9 @@ choice of destinations is not part of version 1.0.
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Final
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from polytranslate.db.engine import SessionFactory, Tenant, system_scope, tenant_scope
@@ -22,11 +23,14 @@ from polytranslate.db.models import (
     DeliveryStatus,
     DestinationGroup,
     ForumTopic,
+    MediaStatus,
     Message,
+    MessageMedia,
     SourceChat,
     Translation,
     TranslationStatus,
     UserSource,
+    UserTargetLanguage,
 )
 from polytranslate.db.pipeline import OutboxRepository
 from polytranslate.delivery.destinations import CheckResult
@@ -35,12 +39,16 @@ from polytranslate.delivery.worker import (
     DeliveryContext,
     DeliveryJobRef,
     DestinationRef,
+    MediaRef,
     TopicRef,
 )
+from polytranslate.domain.media import MediaKind
 from polytranslate.jobs.rows import OutboxJobRows
 
 _FINISHED = (DeliveryStatus.SENT, DeliveryStatus.FAILED, DeliveryStatus.SKIPPED)
 _COUNTED = frozenset({DeliveryStatus.SENT, DeliveryStatus.RETRYING, DeliveryStatus.FAILED})
+_MEDIA_WAIT_S: Final = 5.0  # a file of this delivery is not downloaded yet
+_ALBUM_SETTLE_S: Final = 3.0  # Telegram sends album items as separate, near-simultaneous messages
 
 
 class DbDeliveryStore(OutboxJobRows):
@@ -88,9 +96,10 @@ class DbDeliveryStore(OutboxJobRows):
             if row is None:
                 return None
             translation, message, chat = row
-            if translation.status is not TranslationStatus.DONE:
+            if not _deliverable(translation, message):
                 return None  # nothing to deliver for a skipped or failed language
             destinations = await _destinations(tenant, translation, message)
+            media, album_member, media_wait_s = await _media(tenant, translation, message)
             return DeliveryContext(
                 user_id=user_id,
                 translation_id=translation.id,
@@ -109,6 +118,9 @@ class DbDeliveryStore(OutboxJobRows):
                     is_protected=chat.is_protected,
                 ),
                 destinations=destinations,
+                media=media,
+                album_member=album_member,
+                media_wait_s=media_wait_s,
             )
 
     async def save_check(self, user_id: int, destination_id: int, result: CheckResult) -> None:
@@ -263,6 +275,86 @@ class DbDeliveryStore(OutboxJobRows):
         )
         async with tenant_scope(self._factory, user_id) as tenant:
             await tenant.session.execute(stmt)
+
+
+def _deliverable(translation: Translation, message: Message) -> bool:
+    """A finished translation; its text may be empty for a media-only message (Phase 8)."""
+    return translation.status is TranslationStatus.DONE and (
+        translation.text is not None or message.has_media
+    )
+
+
+async def _media(
+    tenant: Tenant, translation: Translation, message: Message
+) -> tuple[tuple[MediaRef, ...], bool, float]:
+    """The media this delivery reposts, whether it is a non-leading album message, and how long
+    to wait before sending.
+
+    Media goes out once per group, not once per language: the user's first target language
+    carries it, the other languages send text only. An album (messages sharing ``grouped_id``)
+    is reposted as one media group by the delivery of its first message; corrections of edited
+    messages never repost media (DEC-01).
+    """
+    if not message.has_media or message.version > 1:
+        return (), False, 0.0
+    s, uid = tenant.session, tenant.user_id
+    first_lang = await s.scalar(
+        select(UserTargetLanguage.lang)
+        .where(UserTargetLanguage.user_id == uid)
+        .order_by(UserTargetLanguage.position)
+        .limit(1)
+    )
+    if translation.target_lang != first_lang:
+        return (), False, 0.0
+    if message.grouped_id is None:
+        scope = Message.id == message.id
+    else:
+        scope = and_(
+            Message.user_source_id == message.user_source_id,
+            Message.grouped_id == message.grouped_id,
+            Message.version == 1,
+            Message.is_deleted.is_(False),
+        )
+    rows = (
+        await s.execute(
+            select(
+                MessageMedia,
+                Message.tg_message_id,
+                func.extract("epoch", func.now() - Message.created_at),
+            )
+            .join(
+                Message,
+                and_(
+                    Message.user_id == MessageMedia.user_id, Message.id == MessageMedia.message_id
+                ),
+            )
+            .where(MessageMedia.user_id == uid, scope)
+            .order_by(Message.tg_message_id, MessageMedia.id)
+        )
+    ).all()
+    if not rows:
+        return (), False, 0.0
+    if rows[0][1] != message.tg_message_id:
+        return (), True, 0.0  # the first album message carries the whole album
+    items = tuple(
+        MediaRef(
+            media_id=media.id,
+            tg_message_id=int(tg_message_id),
+            kind=MediaKind(media.kind),
+            status=media.status,
+            storage_path=media.storage_path,
+            size_bytes=media.size_bytes,
+            file_name=media.file_name,
+            error_code=media.error_code,
+        )
+        for media, tg_message_id, _age in rows
+    )
+    wait = 0.0
+    if any(item.status is MediaStatus.PENDING for item in items):
+        wait = _MEDIA_WAIT_S
+    elif message.grouped_id is not None and float(rows[0][2]) < _ALBUM_SETTLE_S:
+        wait = _ALBUM_SETTLE_S  # later album items may still be on their way
+    return items, False, wait
 
 
 async def _destinations(

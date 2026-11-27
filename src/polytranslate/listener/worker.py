@@ -25,7 +25,9 @@ from dataclasses import dataclass
 from typing import Final, Protocol
 
 from polytranslate.core.logging import get_logger
-from polytranslate.db.pipeline import IngestResult, LeaseLostError
+from polytranslate.db.models import MediaStatus
+from polytranslate.db.pipeline import IngestOutcome, IngestResult, LeaseLostError
+from polytranslate.domain.media import BOT_UPLOAD_MAX_BYTES, MediaFailure, MediaJob, MediaSkip
 from polytranslate.jobs.retry import RetryPolicy
 from polytranslate.listener.events import (
     EventKind,
@@ -36,6 +38,7 @@ from polytranslate.listener.events import (
     ListenerEvent,
     SourceRef,
 )
+from polytranslate.media.storage import MediaStorage, MediaTooLargeError
 from polytranslate.telegram.auth import SessionInvalidError
 
 log = get_logger("polytranslate.listener")
@@ -60,12 +63,22 @@ class ListenerConfig:
     backfill_limit: int = 200
     scan_every_s: float = 15.0
     retry: RetryPolicy = _RECONNECT_RETRY  # frozen, so sharing one instance is safe
+    # --- media download (Phase 8, FR-036, DEC-04) ---
+    media_max_bytes: int = BOT_UPLOAD_MAX_BYTES
+    media_ttl_s: int = 24 * 3600
+    media_attempts: int = 3  # downloads tried before the item is given up (FR-038)
+    media_batch: int = 20
+    media_poll_s: float = 15.0  # safety poll; a stored media message wakes the fetcher at once
 
     def __post_init__(self) -> None:
         if not 0 < self.renew_every_s < self.lease_ttl_s:
             raise ValueError("need 0 < renew_every_s < lease_ttl_s")
         if self.backfill_limit < 0:
             raise ValueError("backfill_limit must be >= 0")
+        if self.media_max_bytes < 1 or self.media_ttl_s < 1 or self.media_attempts < 1:
+            raise ValueError("media limits must be positive")
+        if self.media_batch < 1 or self.media_poll_s <= 0:
+            raise ValueError("media_batch and media_poll_s must be positive")
 
 
 class ListenerStore(Protocol):
@@ -85,6 +98,14 @@ class ListenerStore(Protocol):
         self, user_id: int, token: int, source_id: int | None, message_ids: Sequence[int]
     ) -> int: ...
     async def candidates(self, shard_index: int, shard_count: int) -> list[int]: ...
+    # --- media (Phase 8) ---
+    async def pending_media(self, user_id: int, limit: int) -> list[MediaJob]: ...
+    async def media_stored(
+        self, user_id: int, token: int, media_id: int, *, path: str, size_bytes: int, ttl_s: int
+    ) -> bool: ...
+    async def media_failed(
+        self, user_id: int, token: int, media_id: int, code: str, *, status: MediaStatus | None
+    ) -> None: ...
 
 
 def new_owner_id() -> str:
@@ -108,6 +129,7 @@ class UserListener:
         owner: str,
         config: ListenerConfig | None = None,
         sleep: Callable[[float], Awaitable[object]] | None = None,
+        storage: MediaStorage | None = None,  # None: media is not downloaded (tests, tools)
     ) -> None:
         self.user_id = user_id
         self._store = store
@@ -115,7 +137,10 @@ class UserListener:
         self._owner = owner
         self._config = config or ListenerConfig()
         self._sleep = sleep or asyncio.sleep
-        self._sources: dict[int, SourceRef] = {}
+        self._storage = storage
+        self._media_wakeup = asyncio.Event()
+        self._sources: dict[int, SourceRef] = {}  # by Telegram chat id
+        self._by_source_id: dict[int, SourceRef] = {}
         self._attempt = 0
         self._last_renew = 0.0
         self.connects = 0  # for tests and metrics
@@ -206,6 +231,8 @@ class UserListener:
             asyncio.create_task(self._keep_lease(token), name="lease"),
             asyncio.create_task(self._until_disconnected(client), name="connection"),
         ]
+        if self._storage is not None:
+            tasks.append(asyncio.create_task(self._fetch_media(client, token), name="media"))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
             for task in done:
@@ -236,6 +263,7 @@ class UserListener:
         if not sources:
             raise _Stop(ListenerExit.NO_SOURCES)
         self._sources = {source.tg_chat_id: source for source in sources}
+        self._by_source_id = {source.user_source_id: source for source in sources}
 
     async def _backfill(self, client: ListenerClient, token: int) -> None:
         """Catch up after a restart or reconnect, starting at each source's stored cursor.
@@ -251,7 +279,10 @@ class UserListener:
                 continue
             missed = await client.history(source, limit=limit)
             for message in missed:
-                await self._store.record_new(self.user_id, token, source.user_source_id, message)
+                result = await self._store.record_new(
+                    self.user_id, token, source.user_source_id, message
+                )
+                self._wake_fetcher(message, result)
             if missed:
                 log.info(
                     "listener_backfill", user_id=self.user_id, source=source.user_source_id,
@@ -296,10 +327,81 @@ class UserListener:
             result = await self._store.record_edit(
                 self.user_id, token, source.user_source_id, message
             )
+        self._wake_fetcher(message, result)
         log.debug(
             "listener_event", user_id=self.user_id, kind=event.kind.value,
             outcome=result.outcome.value,
         )  # fmt: skip
+
+    # ------------------------------------------------------------------ media (Phase 8)
+    def _wake_fetcher(self, message: IncomingMessage, result: IngestResult) -> None:
+        if message.media is not None and result.outcome is IngestOutcome.STORED:
+            self._media_wakeup.set()
+
+    async def _fetch_media(self, client: ListenerClient, token: int) -> None:
+        """Download allowed media to the shared volume, one file at a time (FR-036, DEC-04).
+
+        Runs beside the event consumer, so a large file never delays new messages. A store
+        outage is waited out; connection trouble ends the connection like everywhere else.
+        """
+        cfg = self._config
+        while True:
+            self._media_wakeup.clear()
+            try:
+                jobs = await self._store.pending_media(self.user_id, cfg.media_batch)
+                for job in jobs:
+                    await self._fetch_one(client, token, job)
+            except (LeaseLostError, ListenerConnectionError, SessionInvalidError, _Stop):
+                raise
+            except Exception:  # noqa: BLE001 - store briefly unavailable: try again later
+                log.warning("media_fetch_failed", user_id=self.user_id)
+                jobs = []
+            if len(jobs) < cfg.media_batch:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._media_wakeup.wait(), cfg.media_poll_s)
+
+    async def _fetch_one(self, client: ListenerClient, token: int, job: MediaJob) -> None:
+        storage = self._storage
+        assert storage is not None  # noqa: S101 - the task only runs with storage
+        cfg = self._config
+        last_try = job.attempts + 1 >= cfg.media_attempts
+        retry_or_fail = MediaStatus.FAILED if last_try else None
+
+        async def fail(code: str, status: MediaStatus | None) -> None:
+            await self._store.media_failed(self.user_id, token, job.media_id, code, status=status)
+            log.info(
+                "media_not_stored", user_id=self.user_id, media_id=job.media_id, reason=code,
+                final=status is not None,
+            )  # fmt: skip
+
+        source = self._by_source_id.get(job.user_source_id)
+        if source is None:
+            await fail(MediaFailure.SOURCE_INACTIVE, MediaStatus.FAILED)
+            return
+        relative = storage.relative_path(self.user_id, job.media_id)
+        try:
+            chunks = await client.download(source, job.tg_message_id)
+            if chunks is None:
+                await fail(MediaFailure.SOURCE_GONE, MediaStatus.FAILED)
+                return
+            size = await storage.write(relative, chunks, max_bytes=cfg.media_max_bytes)
+        except MediaTooLargeError:
+            await fail(MediaSkip.TOO_LARGE, MediaStatus.SKIPPED)  # Telegram did not say the size
+            return
+        except ListenerConnectionError:
+            await fail(MediaFailure.DOWNLOAD_FAILED, retry_or_fail)
+            raise  # reconnect with backoff; a flood wait is honoured there
+        except OSError:
+            await fail(MediaFailure.STORAGE_ERROR, retry_or_fail)
+            return
+        if not await self._store.media_stored(
+            self.user_id, token, job.media_id, path=relative, size_bytes=size,
+            ttl_s=cfg.media_ttl_s,
+        ):  # fmt: skip
+            with contextlib.suppress(OSError):
+                await storage.remove(relative)  # the row moved on meanwhile (expired)
+            return
+        log.info("media_stored", user_id=self.user_id, media_id=job.media_id, size_bytes=size)
 
 
 class ShardSupervisor:

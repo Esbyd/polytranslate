@@ -24,6 +24,18 @@ services:
     volumes:
       - ./src:/app/src:ro
 
+  janitor:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+      - media:/var/lib/polytranslate/media
+
   app-check:
     image: polytranslate:dev
     build:
@@ -55,6 +67,8 @@ services:
       REDIS_HOST: redis
       # /app is read-only for the non-root user; skip pytest's on-disk cache.
       PYTEST_ADDOPTS: "-p no:cacheprovider"
+      # Enables tests/integration/test_libretranslate_live.py (ADR-0012).
+      PT_LIBRETRANSLATE_URL: http://libretranslate:5000
     # session_keys: the `telegram` commands encrypt sessions with it (ADR-0008).
     secrets: [postgres_pw, redis_pw, session_keys]
     networks: [data, egress]
@@ -74,3 +88,33 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      libretranslate:
+        condition: service_healthy
+
+  # Self-hosted LibreTranslate for the live engine tests (ADR-0012). Dev only, started with the
+  # "tools" container, no published port. The first start downloads the en/de/fa models
+  # (~600 MB) into the "lt_models" volume; later starts reuse them.
+  libretranslate:
+    image: libretranslate/libretranslate@sha256:cd587072f9aa48ab441311be673d8963777d6e2dd88eb987c269c88a0bc4a4b1  # v1.10.0
+    profiles: [tools]
+    environment:
+      LT_LOAD_ONLY: en,fa,de
+      LT_DISABLE_WEB_UI: "true"
+    volumes:
+      - lt_models:/home/libretranslate/.local
+    networks: [egress]
+    healthcheck:
+      # The image's own healthcheck reports healthy while it is still booting; ask /languages.
+      test:
+        - CMD
+        - /app/venv/bin/python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:5000/languages', timeout=5)"
+      interval: 5s
+      timeout: 6s
+      retries: 60
+      start_period: 600s
+    restart: unless-stopped
+
+volumes:
+  lt_models: {}  # LibreTranslate models, dev only

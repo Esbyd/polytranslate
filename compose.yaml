@@ -100,6 +100,25 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Media / retention cleanup (Phase 8, DEC-04). Removes expired temporary media from the shared
+  # "media" volume and deletes old pipeline rows. Idempotent; one replica is enough. Only needs
+  # PostgreSQL, so it stays on the internal network. The listener (writes) and the deliverer
+  # (reads) mount the same volume at /var/lib/polytranslate/media.
+  janitor:
+    <<: *app
+    command: ["janitor"]
+    networks: [data]
+    volumes:
+      - media:/var/lib/polytranslate/media
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
   # Phase 1 smoke check: validates config and connectivity, then exits 0.
   app-check:
     <<: *app
@@ -121,6 +140,7 @@ networks:
 volumes:
   pgdata: {}
   redisdata: {}
+  media: {}  # temporary media files, TTL-bounded (DEC-04); never backed up
 
 secrets:
   postgres_pw:

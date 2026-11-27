@@ -8,7 +8,7 @@ Library exceptions are never chained (``from None``): their text may contain req
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC
 from typing import Any, Final
@@ -18,6 +18,7 @@ from telethon.sessions import StringSession
 
 from polytranslate import __version__
 from polytranslate.db.models import ChatKind
+from polytranslate.domain.media import MediaInfo, MediaKind
 from polytranslate.listener.events import (
     EventHandler,
     IncomingMessage,
@@ -29,6 +30,7 @@ from polytranslate.listener.events import (
 from polytranslate.telegram.auth import SessionInvalidError
 
 DEVICE_MODEL: Final = "PolyTranslate"
+_CHUNK_BYTES: Final = 512 * 1024  # Telegram's largest download request size
 _SESSION_INVALID: Final = (
     errors.AuthKeyUnregisteredError,
     errors.SessionRevokedError,
@@ -49,6 +51,33 @@ def _mapped() -> Iterator[None]:
         raise ListenerConnectionError() from None
 
 
+def _media(message: Any) -> MediaInfo | None:
+    """Photo, video and file metadata; None for anything the bot does not repost.
+
+    Link previews, polls, locations, contacts, dice and stickers have no media item to
+    repost. The id is Telegram's own photo/document id: stable, but not a Bot API file_id.
+    """
+    if message.sticker is not None:
+        return None
+    if message.photo is not None:
+        kind, media_id = MediaKind.PHOTO, f"photo:{message.photo.id}"
+    elif message.document is not None:
+        is_video = message.video is not None
+        kind = MediaKind.VIDEO if is_video else MediaKind.DOCUMENT
+        media_id = f"document:{message.document.id}"
+    else:
+        return None
+    file = message.file
+    size = getattr(file, "size", None)
+    return MediaInfo(
+        kind=kind,
+        file_unique_id=media_id,
+        size_bytes=int(size) if isinstance(size, int) and size >= 0 else None,
+        mime_type=getattr(file, "mime_type", None) or None,
+        file_name=getattr(file, "name", None) or None,
+    )
+
+
 def _incoming(message: Any) -> IncomingMessage:
     date = message.date
     if date is not None and date.tzinfo is None:
@@ -61,6 +90,8 @@ def _incoming(message: Any) -> IncomingMessage:
         has_media=message.media is not None,
         grouped_id=message.grouped_id,
         is_forward=message.fwd_from is not None,
+        media=_media(message) if message.media is not None else None,
+        is_protected=bool(message.noforwards),
     )
 
 
@@ -117,6 +148,18 @@ class TelethonListenerClient:
     async def wait_disconnected(self) -> None:
         with _mapped():
             await self._client.disconnected
+
+    async def download(self, source: SourceRef, message_id: int) -> AsyncIterator[bytes] | None:
+        with _mapped():
+            message = await self._client.get_messages(_input_peer(source), ids=message_id)
+        if not isinstance(message, types.Message) or _media(message) is None:
+            return None  # deleted meanwhile, or the media was edited away
+        return self._chunks(message.document or message.photo)
+
+    async def _chunks(self, file: Any) -> AsyncIterator[bytes]:
+        with _mapped():
+            async for chunk in self._client.iter_download(file, request_size=_CHUNK_BYTES):
+                yield bytes(chunk)
 
     async def stop(self) -> None:
         disconnect = self._client.disconnect()

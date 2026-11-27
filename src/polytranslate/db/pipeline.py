@@ -26,6 +26,7 @@ from polytranslate.db.models import (
     ChatKind,
     ListenerLease,
     Message,
+    MessageMedia,
     OutboxJob,
     OutboxStatus,
     SessionStatus,
@@ -36,6 +37,7 @@ from polytranslate.db.models import (
     UserSource,
     UserStatus,
 )
+from polytranslate.domain.media import BOT_UPLOAD_MAX_BYTES, decide, initial_status
 from polytranslate.domain.messages import FilterReason, filter_reason, text_hash
 from polytranslate.jobs import kinds
 from polytranslate.listener.events import IncomingMessage, SourceRef
@@ -68,10 +70,17 @@ def _rowcount(result: Any) -> int:
 
 # --------------------------------------------------------------------------- tenant scope
 class IngestRepository:
-    def __init__(self, tenant: Tenant, *, lease_token: int) -> None:
+    def __init__(
+        self,
+        tenant: Tenant,
+        *,
+        lease_token: int,
+        media_max_bytes: int = BOT_UPLOAD_MAX_BYTES,
+    ) -> None:
         self._s = tenant.session
         self._uid = tenant.user_id
         self._token = lease_token
+        self._media_max_bytes = media_max_bytes
 
     async def check_lease(self) -> None:
         """Fail unless our lease is still valid; FOR SHARE blocks a takeover until we commit."""
@@ -241,7 +250,38 @@ class IngestRepository:
             .on_conflict_do_nothing(index_elements=["user_source_id", "tg_message_id", "version"])
             .returning(Message.id)
         )
-        return await self._s.scalar(stmt)
+        row_id = await self._s.scalar(stmt)
+        if row_id is not None and message.media is not None:
+            await self._insert_media(source_id, row_id, message)
+        return row_id
+
+    async def _insert_media(self, source_id: int, row_id: int, message: IncomingMessage) -> None:
+        """FR-036 / P0-08: metadata only; the size and protected rules decide the status."""
+        media = message.media
+        assert media is not None  # noqa: S101 - checked by the caller
+        protected = message.is_protected or bool(
+            await self._s.scalar(
+                select(SourceChat.is_protected)
+                .join(UserSource, UserSource.source_chat_id == SourceChat.id)
+                .where(UserSource.id == source_id, UserSource.user_id == self._uid)
+            )
+        )
+        skip = decide(media, is_protected=protected, max_bytes=self._media_max_bytes)
+        await self._s.execute(
+            pg_insert(MessageMedia)
+            .values(
+                user_id=self._uid,
+                message_id=row_id,
+                kind=media.kind.value,
+                file_unique_id=media.file_unique_id,
+                size_bytes=media.size_bytes,
+                mime_type=media.mime_type,
+                file_name=media.file_name,
+                status=initial_status(skip),
+                error_code=None if skip is None else skip.value,
+            )
+            .on_conflict_do_nothing(index_elements=["message_id"])
+        )
 
     async def _enqueue(self, kind: str, message_row_id: int) -> None:
         await self._s.execute(

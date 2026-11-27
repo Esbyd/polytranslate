@@ -14,7 +14,7 @@ import os
 import secrets
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 import asyncpg
 import pytest
@@ -36,7 +36,9 @@ from polytranslate.db.engine import (
 from polytranslate.db.models import (
     ChatKind,
     DestinationGroup,
+    MediaStatus,
     Message,
+    MessageMedia,
     OutboxJob,
     OutboxStatus,
     SessionStatus,
@@ -53,6 +55,7 @@ from polytranslate.db.repositories import (
     UserDirectory,
     rotate_sessions,
 )
+from polytranslate.domain.media import MB, MediaInfo, MediaKind
 from polytranslate.domain.messages import FilterReason
 from polytranslate.jobs import kinds
 from polytranslate.jobs.outbox import OutboxRelay, RelayConfig
@@ -356,7 +359,7 @@ async def _pause_source(factory: SessionFactory, user_id: int, source_id: int) -
 
 
 def _incoming(
-    chat_id: int, message_id: int, body: str | None = "hello", **extra: bool
+    chat_id: int, message_id: int, body: str | None = "hello", **extra: Any
 ) -> IncomingMessage:
     return IncomingMessage(
         chat_id=chat_id, message_id=message_id, date=datetime.now(UTC), text=body, **extra
@@ -365,6 +368,77 @@ def _incoming(
 
 def _listener_store(factory: SessionFactory) -> DbListenerStore:
     return DbListenerStore(factory, SessionCipher(KeyRing({1: generate_key()})))
+
+
+async def test_listener_stores_media_metadata(factory: SessionFactory) -> None:
+    """FR-036 / P0-08: metadata only, with the size limit and the protected rule applied."""
+    store = DbListenerStore(
+        factory, SessionCipher(KeyRing({1: generate_key()})), media_max_bytes=10 * MB
+    )
+    user = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+    token = await store.acquire(user, "proc", 30)
+    assert token is not None
+
+    def media(message_id: int, size: int | None, **extra: Any) -> IncomingMessage:
+        info = MediaInfo(
+            kind=MediaKind.VIDEO,
+            file_unique_id=f"document:{message_id}",
+            size_bytes=size,
+            mime_type="video/mp4",
+            file_name="clip.mp4",
+        )
+        return _incoming(chat, message_id, None, has_media=True, media=info, **extra)
+
+    small = await store.record_new(user, token, source_id, media(1, 2 * MB))
+    large = await store.record_new(user, token, source_id, media(2, 20 * MB))
+    flagged = await store.record_new(user, token, source_id, media(3, 1 * MB, is_protected=True))
+    again = await store.record_new(user, token, source_id, media(1, 2 * MB))
+    assert {small.outcome, large.outcome, flagged.outcome} == {IngestOutcome.STORED}
+    assert again.outcome is IngestOutcome.DUPLICATE  # no second media row either
+
+    # A chat marked protected in the catalogue protects every message, flag or not.
+    async with system_scope(factory) as scope:
+        await scope.session.execute(
+            update(SourceChat).where(SourceChat.tg_chat_id == chat).values(is_protected=True)
+        )
+    catalogue = await store.record_new(user, token, source_id, media(4, 1 * MB))
+
+    async with tenant_scope(factory, user) as tenant:
+        rows = (
+            await tenant.session.execute(
+                select(
+                    MessageMedia.message_id,
+                    MessageMedia.kind,
+                    MessageMedia.status,
+                    MessageMedia.error_code,
+                    MessageMedia.size_bytes,
+                    MessageMedia.mime_type,
+                    MessageMedia.file_name,
+                ).order_by(MessageMedia.message_id)
+            )
+        ).all()
+    assert [tuple(row) for row in rows] == [
+        (small.message_id, "video", MediaStatus.PENDING, None, 2 * MB, "video/mp4", "clip.mp4"),
+        (large.message_id, "video", MediaStatus.SKIPPED, "too_large", 20 * MB, "video/mp4",
+         "clip.mp4"),
+        (flagged.message_id, "video", MediaStatus.SKIPPED, "protected", 1 * MB, "video/mp4",
+         "clip.mp4"),
+        (catalogue.message_id, "video", MediaStatus.SKIPPED, "protected", 1 * MB, "video/mp4",
+         "clip.mp4"),
+    ]  # fmt: skip
+
+    # RLS: another tenant sees none of it; a stored file needs a path and an expiry.
+    other = await _make_user(factory)
+    async with tenant_scope(factory, other) as tenant:
+        assert await tenant.session.scalar(select(func.count()).select_from(MessageMedia)) == 0
+    with pytest.raises(DBAPIError, match="stored_has_path"):
+        async with tenant_scope(factory, user) as tenant:
+            await tenant.session.execute(
+                update(MessageMedia)
+                .where(MessageMedia.message_id == small.message_id)
+                .values(status=MediaStatus.STORED)
+            )
 
 
 async def test_listener_lease_fencing(factory: SessionFactory) -> None:
