@@ -102,6 +102,14 @@ class Settings(BaseSettings):
     shared_cache_enabled: bool = True  # admin switch for the public-channel cache (P0-07)
     translation_worker_concurrency: int = Field(default=8, ge=1, le=256)
 
+    # --- delivery through the bot (Phase 6, NFR-010, NFR-020) ----------------
+    # Telegram allows about 20 messages per minute in one group and 30 per second in total;
+    # the defaults stay a little below. The limits hold per deliverer process.
+    delivery_per_chat_per_minute: int = Field(default=18, ge=1, le=20)
+    delivery_global_per_second: int = Field(default=25, ge=1, le=30)
+    delivery_max_wait_s: float = Field(default=30.0, ge=0, le=300)
+    delivery_worker_concurrency: int = Field(default=8, ge=1, le=256)
+    topic_name_template: str = "{title}"  # FR-021: {title} and {username} only
     # --- default usage limits per user, UTC day / month (DEC-05, P0-03) ------
     quota_daily_count: int | None = Field(default=None, ge=0)
     quota_monthly_count: int | None = Field(default=None, ge=0)
@@ -157,6 +165,14 @@ class Settings(BaseSettings):
             except KeyRingError as exc:
                 # The message never contains key material (see security.keyring).
                 raise ValueError(f"SESSION_KEYS is invalid: {exc}") from None
+
+        # Imported here: delivery.render is light, but config must not import it at load time.
+        from polytranslate.delivery.render import validate_topic_template  # noqa: PLC0415
+
+        try:
+            validate_topic_template(self.topic_name_template)
+        except ValueError as exc:
+            raise ValueError(f"TOPIC_NAME_TEMPLATE: {exc}") from None
 
         if self.environment is Environment.PROD:
             problems = self._prod_problems()

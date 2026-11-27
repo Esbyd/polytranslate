@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from polytranslate.db.engine import SessionFactory, SystemScope, Tenant, system_scope, tenant_scope
 from polytranslate.db.models import (
     Message,
+    OutboxJob,
     PrivatePolicy,
     SourceChat,
     Translation,
@@ -28,6 +29,7 @@ from polytranslate.db.models import (
     UserTargetLanguage,
 )
 from polytranslate.db.pipeline import OutboxRepository
+from polytranslate.jobs import kinds
 from polytranslate.translation.cache import choose_scope
 from polytranslate.translation.gateway import GatewayResult
 from polytranslate.translation.quota import QuotaLimits, UsageTotals, period_starts
@@ -158,7 +160,21 @@ class DbTranslationStore:
                 text=result.text, provider=result.provider, model=result.model, error_code=None,
             )  # fmt: skip
             # None: another worker already finished this language - never bill it twice.
-            if translation_id is None or not record_usage:
+            if translation_id is None:
+                return
+            # Phase 6: the finished translation is delivered by its own job, queued in the same
+            # transaction (ADR-0003); the dedup key keeps it to one job per translation.
+            await tenant.session.execute(
+                pg_insert(OutboxJob)
+                .values(
+                    user_id=ctx.user_id,
+                    kind=kinds.DELIVER_TRANSLATION,
+                    payload={"translation_id": translation_id},
+                    dedup_key=kinds.dedup_key(kinds.DELIVER_TRANSLATION, translation_id),
+                )
+                .on_conflict_do_nothing(index_elements=["dedup_key"])
+            )
+            if not record_usage:
                 return
             tenant.session.add(
                 TranslationUsage(

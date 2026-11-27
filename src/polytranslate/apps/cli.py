@@ -79,6 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
     listener.add_argument("--shard-count", type=int, default=1)
     sub.add_parser("relay", help="run the outbox relay service (ADR-0003)")
     sub.add_parser("translator", help="run the translation worker service (ADR-0012)")
+    sub.add_parser("deliverer", help="run the delivery worker service (Phase 6)")
     return parser
 
 
@@ -263,7 +264,7 @@ def _cmd_telegram(settings: Settings, args: argparse.Namespace) -> int:
     )
 
 
-_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator"})
+_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator", "deliverer"})
 
 
 def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
@@ -281,6 +282,8 @@ def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
         )
     if command == "relay":
         return asyncio.run(services.run_relay(settings))
+    if command == "deliverer":
+        return asyncio.run(services.run_deliverer(settings))
     return asyncio.run(services.run_translator(settings))
 
 

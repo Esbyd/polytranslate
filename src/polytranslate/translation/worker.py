@@ -17,7 +17,6 @@ Message text never appears in logs or errors.
 
 from __future__ import annotations
 
-import enum
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -28,6 +27,7 @@ from polytranslate.core.logging import get_logger
 from polytranslate.db.models import OutboxStatus, TranslationStatus
 from polytranslate.domain.messages import normalize_text
 from polytranslate.jobs import kinds
+from polytranslate.jobs.outcome import JobOutcome
 from polytranslate.jobs.retry import RetryPolicy
 from polytranslate.translation.gateway import (
     PASSTHROUGH,
@@ -106,14 +106,6 @@ class TranslationStore(Protocol):
     async def fail_job(self, job_id: int, *, error_code: str) -> bool: ...
 
 
-class JobOutcome(enum.StrEnum):
-    DONE = "done"
-    RETRY = "retry"
-    FAILED = "failed"
-    MISSING = "missing"  # no such job row
-    ALREADY_FINISHED = "already_finished"
-
-
 @dataclass(frozen=True, slots=True)
 class WorkerConfig:
     default_limits: QuotaLimits = field(default_factory=QuotaLimits)
@@ -152,7 +144,7 @@ class TranslationWorker:
             return JobOutcome.MISSING
         if job.status in {OutboxStatus.DONE, OutboxStatus.FAILED}:
             return JobOutcome.ALREADY_FINISHED
-        if job.kind not in kinds.ALL or job.user_id is None or job.message_id is None:
+        if job.kind not in kinds.TRANSLATION or job.user_id is None or job.message_id is None:
             await self._store.fail_job(job_id, error_code="bad_job")
             log.error("job_invalid", job_id=job_id, kind=job.kind)
             return JobOutcome.FAILED

@@ -66,6 +66,7 @@ ignore = [
 "src/polytranslate/apps/cli.py" = ["T201"]
 "src/polytranslate/apps/telegram_cli.py" = ["T201"]
 "src/polytranslate/apps/listener_smoke.py" = ["T201"]
+"src/polytranslate/apps/delivery_smoke.py" = ["T201"]
 "src/polytranslate/core/logging.py" = ["A005"]
 # Frozen Alembic revisions keep Alembic's rendered layout (ADR-0009).
 "src/polytranslate/db/migrations/versions/*.py" = ["E501"]

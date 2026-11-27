@@ -1,10 +1,13 @@
-"""Long-running service entrypoints (Phase 4: ADR-0011, Phase 5: ADR-0012).
+"""Long-running service entrypoints (Phase 4: ADR-0011, Phase 5: ADR-0012, Phase 6: delivery).
 
     polytranslate listener [--shard-index N --shard-count M]
     polytranslate relay
     polytranslate translator
+    polytranslate deliverer
 
-All stop cleanly on SIGTERM / SIGINT (``docker compose stop``), releasing their leases.
+The relay publishes each job kind to its own Redis queue; the translator and the deliverer each
+listen on one. All stop cleanly on SIGTERM / SIGINT (``docker compose stop``), releasing their
+leases.
 """
 
 from __future__ import annotations
@@ -17,8 +20,11 @@ from typing import Any
 from polytranslate.core.config import Settings
 from polytranslate.core.logging import get_logger
 from polytranslate.db.engine import create_engine, create_session_factory
+from polytranslate.delivery.ratelimit import SendLimiter
+from polytranslate.delivery.store import DbDeliveryStore
+from polytranslate.delivery.worker import DeliveryConfig, DeliveryWorker
 from polytranslate.jobs import kinds
-from polytranslate.jobs.outbox import OutboxRelay, TaskiqPublisher, redis_broker
+from polytranslate.jobs.outbox import OutboxRelay, RoutingPublisher, TaskiqPublisher, redis_broker
 from polytranslate.listener.store import DbListenerStore
 from polytranslate.listener.worker import ShardSupervisor, UserListener, new_owner_id
 from polytranslate.security.crypto import SessionCipher
@@ -68,21 +74,31 @@ async def run_listener(settings: Settings, *, shard_index: int, shard_count: int
     return 0
 
 
+QUEUES: tuple[str, ...] = (kinds.QUEUE_TRANSLATION, kinds.QUEUE_DELIVERY)
+
+
 async def run_relay(settings: Settings) -> int:
-    broker = redis_broker(settings.redis_url().get_secret_value())
+    url = settings.redis_url().get_secret_value()
+    brokers = {queue: redis_broker(url, queue_name=queue) for queue in QUEUES}
     engine = create_engine(settings)
     try:
-        await broker.startup()
-        relay = OutboxRelay(create_session_factory(engine), TaskiqPublisher(broker))
+        for broker in brokers.values():
+            await broker.startup()
+        publisher = RoutingPublisher(
+            {queue: TaskiqPublisher(broker) for queue, broker in brokers.items()}
+        )
+        relay = OutboxRelay(create_session_factory(engine), publisher)
         await relay.run(_stop_event())
     finally:
-        with contextlib.suppress(Exception):
-            await broker.shutdown()
+        for broker in brokers.values():
+            with contextlib.suppress(Exception):
+                await broker.shutdown()
         await engine.dispose()
     return 0
 
 
-TRANSLATION_KINDS = tuple(sorted(kinds.ALL))
+TRANSLATION_KINDS = tuple(sorted(kinds.TRANSLATION))
+DELIVERY_KINDS = tuple(sorted(kinds.DELIVERY))
 
 
 def register_translation_tasks(broker: Any, worker: TranslationWorker) -> tuple[str, ...]:
@@ -143,5 +159,65 @@ async def run_translator(settings: Settings) -> int:
             await gateway.aclose()
         with contextlib.suppress(Exception):
             await redis_client.aclose()
+        await engine.dispose()
+    return 0
+
+
+def register_delivery_tasks(broker: Any, worker: DeliveryWorker) -> tuple[str, ...]:
+    """Same contract as :func:`register_translation_tasks`, on the delivery queue."""
+
+    async def deliver_job(job_id: int) -> str:
+        return (await worker.handle(job_id)).value
+
+    for kind in DELIVERY_KINDS:
+        broker.register_task(deliver_job, task_name=kind)
+    return DELIVERY_KINDS
+
+
+def delivery_config(settings: Settings) -> DeliveryConfig:
+    return DeliveryConfig(topic_template=settings.topic_name_template)
+
+
+def send_limiter(settings: Settings) -> SendLimiter:
+    return SendLimiter(
+        per_chat_per_minute=settings.delivery_per_chat_per_minute,
+        global_per_second=settings.delivery_global_per_second,
+        max_wait_s=settings.delivery_max_wait_s,
+    )
+
+
+async def run_deliverer(settings: Settings) -> int:
+    if settings.bot_token is None:
+        log.error("deliverer_not_configured", missing="BOT_TOKEN")
+        return 2
+    # Imported lazily: only this service needs aiogram and a Taskiq receiver.
+    from taskiq.receiver import Receiver  # noqa: PLC0415
+
+    from polytranslate.delivery.aiogram_bot import AiogramBot  # noqa: PLC0415
+
+    broker = redis_broker(settings.redis_url().get_secret_value(), queue_name=kinds.QUEUE_DELIVERY)
+    broker.is_worker_process = True
+    bot = AiogramBot(settings.bot_token.get_secret_value())
+    engine = create_engine(settings)
+    try:
+        worker = DeliveryWorker(
+            DbDeliveryStore(create_session_factory(engine)),
+            bot,
+            send_limiter(settings),
+            config=delivery_config(settings),
+        )
+        register_delivery_tasks(broker, worker)
+        receiver = Receiver(
+            broker,
+            max_async_tasks=settings.delivery_worker_concurrency,
+            propagate_exceptions=False,
+        )
+        log.info("deliverer_started", concurrency=settings.delivery_worker_concurrency)
+        await receiver.listen(_stop_event())
+    finally:
+        with contextlib.suppress(Exception):
+            await broker.shutdown()
+        with contextlib.suppress(Exception):
+            await bot.aclose()
         await engine.dispose()
     return 0

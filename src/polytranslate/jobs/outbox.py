@@ -22,6 +22,7 @@ from typing import Any, Final, Protocol
 from polytranslate.core.logging import get_logger
 from polytranslate.db.engine import SessionFactory, system_scope
 from polytranslate.db.pipeline import OutboxRepository
+from polytranslate.jobs import kinds
 from polytranslate.jobs.retry import RetryPolicy
 
 log = get_logger("polytranslate.relay")
@@ -130,7 +131,22 @@ class TaskiqPublisher:
         await kicker.kiq(job_id)
 
 
-def redis_broker(url: str, *, queue_name: str = "polytranslate") -> Any:
+class RoutingPublisher:
+    """Sends each job kind to its own queue (:func:`polytranslate.jobs.kinds.queue_for`), so a
+    translator never receives a delivery job and the other way round."""
+
+    def __init__(self, publishers: dict[str, Publisher]) -> None:
+        self._publishers = dict(publishers)
+
+    async def publish(self, kind: str, job_id: int) -> None:
+        queue = kinds.queue_for(kind)  # ValueError for an unknown kind: the row is postponed
+        publisher = self._publishers.get(queue)
+        if publisher is None:
+            raise LookupError(f"no publisher for queue {queue}")
+        await publisher.publish(kind, job_id)
+
+
+def redis_broker(url: str, *, queue_name: str = kinds.QUEUE_TRANSLATION) -> Any:
     from taskiq_redis import ListQueueBroker  # noqa: PLC0415
 
     return ListQueueBroker(url=url, queue_name=queue_name)

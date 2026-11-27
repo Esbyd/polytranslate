@@ -23,20 +23,39 @@ class _RecordingWorker:
         return JobOutcome.DONE
 
 
-def test_every_job_kind_gets_a_task_named_after_it() -> None:
+_REGISTER: dict[str, Any] = {
+    "translation": (services.register_translation_tasks, kinds.TRANSLATION),
+    "delivery": (services.register_delivery_tasks, kinds.DELIVERY),
+}
+
+
+@pytest.mark.parametrize("service", sorted(_REGISTER))
+def test_every_job_kind_gets_a_task_named_after_it(service: str) -> None:
+    register, expected = _REGISTER[service]
     broker = InMemoryBroker()
-    names = services.register_translation_tasks(broker, _RecordingWorker())  # type: ignore[arg-type]
-    assert set(names) == set(kinds.ALL)
-    assert set(broker.get_all_tasks()) >= set(kinds.ALL)
+    names = register(broker, _RecordingWorker())
+    assert set(names) == set(expected)
+    assert set(broker.get_all_tasks()) >= set(expected)
 
 
-@pytest.mark.parametrize("kind", sorted(kinds.ALL))
-async def test_published_job_id_reaches_the_worker(kind: str) -> None:
+def test_every_job_kind_has_exactly_one_service() -> None:
+    assert kinds.TRANSLATION.isdisjoint(kinds.DELIVERY)
+    assert kinds.TRANSLATION | kinds.DELIVERY == kinds.ALL
+    assert {kinds.queue_for(kind) for kind in kinds.DELIVERY} == {kinds.QUEUE_DELIVERY}
+    assert kinds.QUEUE_DELIVERY not in {kinds.queue_for(kind) for kind in kinds.TRANSLATION}
+
+
+@pytest.mark.parametrize(
+    ("service", "kind"),
+    [(service, kind) for service, (_, ks) in sorted(_REGISTER.items()) for kind in sorted(ks)],
+)
+async def test_published_job_id_reaches_the_worker(service: str, kind: str) -> None:
     from taskiq.kicker import AsyncKicker
 
+    register, _ = _REGISTER[service]
     broker = InMemoryBroker()
     worker = _RecordingWorker()
-    services.register_translation_tasks(broker, worker)  # type: ignore[arg-type]
+    register(broker, worker)
     await broker.startup()
     try:
         # Same call the relay makes (TaskiqPublisher): task by name, only the row id.

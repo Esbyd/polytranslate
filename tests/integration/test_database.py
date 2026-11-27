@@ -788,3 +788,134 @@ async def test_translation_worker_with_database(factory: SessionFactory) -> None
             ).all()
         )
     assert statuses == {"de": None, "fr": "quota_daily_count"}
+
+
+# --------------------------------------------------------------------------- delivery (Phase 6)
+async def test_delivery_worker_with_database(factory: SessionFactory) -> None:  # noqa: PLR0915
+    """ADR-0003, FR-016..FR-021, FR-037: a finished translation reaches every destination once."""
+    from polytranslate.db.models import (
+        BotStatus,
+        Delivery,
+        DeliveryStatus,
+        ForumTopic,
+        Translation,
+        UserTargetLanguage,
+    )
+    from polytranslate.delivery.ratelimit import SendLimiter
+    from polytranslate.delivery.store import DbDeliveryStore
+    from polytranslate.delivery.worker import DeliveryWorker
+    from polytranslate.jobs.outcome import JobOutcome
+    from polytranslate.translation.gateway import TranslationGateway
+    from polytranslate.translation.providers import MockProvider
+    from polytranslate.translation.store import DbTranslationStore
+    from polytranslate.translation.worker import TranslationWorker
+    from tests.unit.test_delivery_worker import FakeBot
+
+    listener = _listener_store(factory)
+    user = await _make_user(factory)
+    other = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+    forum_chat, plain_chat = -(10**12) - _new_tg_id(), -(10**12) - _new_tg_id()
+    async with tenant_scope(factory, user) as tenant:
+        tenant.session.add(UserTargetLanguage(user_id=user, lang="de", position=0))
+        forum = DestinationGroup(
+            user_id=user, tg_chat_id=forum_chat, title="Forum", is_forum=True,
+            bot_status=BotStatus.OK, can_manage_topics=True,
+        )  # fmt: skip
+        plain = DestinationGroup(
+            user_id=user, tg_chat_id=plain_chat, title="Plain", is_forum=False,
+            bot_status=BotStatus.OK, can_manage_topics=False,
+        )  # fmt: skip
+        tenant.session.add_all([forum, plain])
+        await tenant.session.flush()
+        forum_id, plain_id = forum.id, plain.id
+
+    token = await listener.acquire(user, "proc", 30)
+    assert token is not None
+    first = await listener.record_new(user, token, source_id, _incoming(chat, 9, "Hello"))
+    assert first.message_id is not None
+    translate_job = await _dispatched_job(factory, listener, user, first.message_id)
+    translations = TranslationWorker(
+        DbTranslationStore(factory), TranslationGateway([MockProvider()])
+    )
+    assert await translations.handle(translate_job) is JobOutcome.DONE
+
+    # The translation queued exactly one delivery job in the same transaction.
+    async with tenant_scope(factory, user) as tenant:
+        translation_id = await tenant.session.scalar(
+            select(Translation.id).where(
+                Translation.message_id == first.message_id, Translation.target_lang == "de"
+            )
+        )
+    assert translation_id is not None
+    await OutboxRelay(factory, _FakePublisher(), config=RelayConfig(batch=1000)).run_once()
+    async with system_scope(factory) as scope:
+        jobs = (
+            await scope.session.scalars(
+                select(OutboxJob.id).where(
+                    OutboxJob.user_id == user,
+                    OutboxJob.dedup_key
+                    == kinds.dedup_key(kinds.DELIVER_TRANSLATION, translation_id),
+                )
+            )
+        ).all()
+    assert len(jobs) == 1
+    (job_id,) = jobs
+
+    bot = FakeBot()
+    store = DbDeliveryStore(factory)
+    worker = DeliveryWorker(store, bot, SendLimiter())
+    assert await worker.handle(job_id) is JobOutcome.DONE
+    assert (await _job(factory, job_id)).status is OutboxStatus.DONE
+    assert sorted(s.chat_id for s in bot.sent) == sorted([forum_chat, plain_chat])
+    by_chat = {s.chat_id: s for s in bot.sent}
+    assert by_chat[forum_chat].topic_id is not None  # forum: one topic for the source
+    assert by_chat[plain_chat].topic_id is None
+    assert all(s.text.startswith("[de]\n[de] Hello") for s in bot.sent)
+
+    async with tenant_scope(factory, user) as tenant:
+        topics = (await tenant.session.scalars(select(ForumTopic))).all()
+        parts = (
+            await tenant.session.execute(
+                select(Delivery.destination_id, Delivery.part_no, Delivery.status)
+                .where(Delivery.translation_id == translation_id)
+                .order_by(Delivery.destination_id)
+            )
+        ).all()
+    assert [(t.destination_id, t.user_source_id, t.tg_topic_id) for t in topics] == [
+        (forum_id, source_id, by_chat[forum_chat].topic_id)
+    ]
+    assert [tuple(p) for p in parts] == [
+        (forum_id, 1, DeliveryStatus.SENT),
+        (plain_id, 1, DeliveryStatus.SENT),
+    ]
+
+    # At-least-once: a redelivered job sends nothing twice.
+    assert await worker.handle(job_id) is JobOutcome.ALREADY_FINISHED
+    ctx = await store.load_context(user, translation_id)
+    assert ctx is not None
+    assert {d.destination_id: d.finished_parts for d in ctx.destinations} == {
+        forum_id: frozenset({1}),
+        plain_id: frozenset({1}),
+    }
+    assert {d.destination_id: d.topic is not None for d in ctx.destinations} == {
+        forum_id: True,
+        plain_id: False,
+    }
+    await store.save_part(
+        user, translation_id, plain_id, 1, status=DeliveryStatus.FAILED, error_code="late"
+    )
+    async with tenant_scope(factory, user) as tenant:
+        kept = await tenant.session.scalar(
+            select(Delivery.status).where(
+                Delivery.translation_id == translation_id, Delivery.destination_id == plain_id
+            )
+        )
+    assert kept is DeliveryStatus.SENT  # a sent part is final
+    assert len(bot.sent) == 2
+
+    # RLS: another tenant can neither read the translation nor touch the destination.
+    assert await store.load_context(other, translation_id) is None
+    assert not await store.update_destination(other, forum_id, bot_status=BotStatus.REMOVED)
+    async with tenant_scope(factory, other) as tenant:
+        assert await tenant.session.scalar(select(func.count()).select_from(Delivery)) == 0

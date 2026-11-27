@@ -93,6 +93,7 @@ class TranslationStatus(enum.StrEnum):
 
 class DeliveryStatus(enum.StrEnum):
     PENDING = "pending"
+    RETRYING = "retrying"  # a temporary error; the job will try again (FR-039, revision 0004)
     SENT = "sent"
     FAILED = "failed"
     SKIPPED = "skipped"
@@ -256,6 +257,8 @@ class DestinationGroup(TimestampMixin, Base):
     tg_chat_id: Mapped[int]
     title: Mapped[str | None]
     is_forum: Mapped[bool] = mapped_column(server_default=text("false"))
+    # The bot may create and rename topics (FR-019); without it a forum gets plain sends.
+    can_manage_topics: Mapped[bool] = mapped_column(server_default=text("false"))
     bot_status: Mapped[BotStatus] = mapped_column(
         str_enum(BotStatus, "bot_status"), server_default=BotStatus.PENDING.value
     )
@@ -277,7 +280,9 @@ class ForumTopic(Base):
     destination_id: Mapped[int]
     user_source_id: Mapped[int]
     tg_topic_id: Mapped[int]
+    name: Mapped[str | None]  # last name set on Telegram, for renames (FR-021, revision 0004)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -396,7 +401,9 @@ class Delivery(TimestampMixin, Base):
     )
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     tg_message_id: Mapped[int | None]
+    tg_topic_id: Mapped[int | None]  # forum topic the part went to (revision 0004)
     last_error_code: Mapped[str | None]
+    sent_at: Mapped[datetime | None]
 
     __table_args__ = (
         ForeignKeyConstraint(
