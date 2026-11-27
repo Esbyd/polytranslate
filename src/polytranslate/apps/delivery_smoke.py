@@ -29,7 +29,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from polytranslate.core.config import get_settings
 from polytranslate.db.models import BotStatus, ChatKind, DeliveryStatus, OutboxStatus
@@ -48,6 +48,11 @@ from polytranslate.delivery.worker import (
 )
 from polytranslate.jobs import kinds
 from polytranslate.jobs.outcome import JobOutcome
+
+if TYPE_CHECKING:
+    from aiogram import Bot
+    from aiogram.client.session.middlewares.base import NextRequestMiddlewareType
+    from aiogram.methods import Response, TelegramMethod
 
 USER: Final = 1
 DESTINATION: Final = 1
@@ -265,11 +270,37 @@ class MemoryStore:
         return True
 
 
+class ReplyRecorder:
+    """aiogram request middleware: which message each sent message replies to, per Telegram.
+
+    The adapter sends replies with ``allow_sending_without_reply``, so Telegram drops a reply it
+    cannot make without an error. Only the returned message shows whether the reply was made.
+    """
+
+    def __init__(self) -> None:
+        self.replies: dict[int, int | None] = {}
+
+    async def __call__[T](
+        self, make_request: NextRequestMiddlewareType[T], bot: Bot, method: TelegramMethod[T]
+    ) -> Response[T]:
+        from aiogram.methods import SendMessage  # noqa: PLC0415
+        from aiogram.types import Message  # noqa: PLC0415
+
+        response = await make_request(bot, method)
+        # Despite the Response[T] annotation, aiogram's session hands back the result itself.
+        result: object = response
+        if isinstance(method, SendMessage) and isinstance(result, Message):
+            parent = result.reply_to_message
+            self.replies[result.message_id] = None if parent is None else parent.message_id
+        return response
+
+
 class CountingBot:
     """Passes every call to the real bot and counts the successful ones."""
 
-    def __init__(self, inner: BotApi) -> None:
+    def __init__(self, inner: BotApi, replies: ReplyRecorder | None = None) -> None:
         self._inner = inner
+        self.replies = replies or ReplyRecorder()
         self.sends = 0
         self.created = 0
         self.renamed = 0
@@ -398,7 +429,14 @@ async def _steps(
 
     original = store.sent(first)[0] if store.sent(first) else None
     item = Item(CORRECTED, TITLE, is_correction=True, reply_to=original)
-    await _deliver(report, store, worker, "correction delivered", item)
+    correction = await _deliver(report, store, worker, "correction delivered", item)
+    sent = store.sent(correction)
+    replied_to = bot.replies.replies.get(sent[0]) if sent else None
+    report.check(
+        "correction replies to the short text",
+        original is not None and replied_to == original,
+        f"original={original} replied_to={replied_to}",
+    )
 
     if forum:
         await _forum_steps(report, store, bot, worker, token)
@@ -421,7 +459,10 @@ async def run(chat_id: int, token: str, *, config: DeliveryConfig, limiter: Send
     from polytranslate.delivery.aiogram_bot import AiogramBot  # noqa: PLC0415
 
     report = Report()
-    bot = CountingBot(AiogramBot(token))
+    inner = AiogramBot(token)
+    replies = ReplyRecorder()
+    inner.client.session.middleware(replies)
+    bot = CountingBot(inner, replies)
     store = MemoryStore(chat_id)
     worker = DeliveryWorker(store, bot, limiter, config=config)
     try:
@@ -432,8 +473,6 @@ async def run(chat_id: int, token: str, *, config: DeliveryConfig, limiter: Send
         await bot.aclose()
     passed = sum(report.results)
     print(f"\n{passed}/{len(report.results)} checks passed", flush=True)
-    if report.ok:
-        print("Check the group: the correction must reply to the short text.", flush=True)
     return 0 if report.ok else 1
 
 

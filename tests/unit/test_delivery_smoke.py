@@ -20,11 +20,17 @@ GROUP = -1001234567890
 
 
 class SmokeBot(FakeBot):
-    """The fake bot, plus Telegram's answers for an unknown chat and a deleted topic."""
+    """The fake bot, plus Telegram's answers for an unknown chat and a deleted topic.
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
+    It also records each reply the way Telegram reports it, as the live run's middleware does;
+    ``drop_replies`` plays Telegram dropping a reply (``allow_sending_without_reply``).
+    """
+
+    def __init__(self, *args: object, drop_replies: bool = False, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self.deleted: set[int] = set()
+        self.recorder = smoke.ReplyRecorder()
+        self.drop_replies = drop_replies
 
     async def send_text(
         self, chat_id: int, text: str, *, topic_id: int | None = None, reply_to: int | None = None
@@ -33,7 +39,9 @@ class SmokeBot(FakeBot):
             raise DeliveryError(api.CHAT_NOT_FOUND, retryable=False)
         if topic_id is not None and topic_id in self.deleted:
             raise DeliveryError(api.TOPIC_MISSING, retryable=False)
-        return await super().send_text(chat_id, text, topic_id=topic_id, reply_to=reply_to)
+        message_id = await super().send_text(chat_id, text, topic_id=topic_id, reply_to=reply_to)
+        self.recorder.replies[message_id] = None if self.drop_replies else reply_to
+        return message_id
 
 
 async def _run(
@@ -46,7 +54,7 @@ async def _run(
 
     monkeypatch.setattr(smoke, "_delete_topic", fake_delete)
     report, store = smoke.Report(), smoke.MemoryStore(GROUP)
-    counting = smoke.CountingBot(bot)
+    counting = smoke.CountingBot(bot, bot.recorder if isinstance(bot, SmokeBot) else None)
     worker = DeliveryWorker(store, counting, SendLimiter(), config=DeliveryConfig())
     await smoke._steps(report, store, counting, worker, "token")
     return report, store
@@ -71,6 +79,15 @@ async def test_correction_replies_to_the_first_delivery(monkeypatch: pytest.Monk
     (correction,) = [s for s in bot.sent if s.reply_to is not None]
     assert smoke.CORRECTED in correction.text
     assert correction.reply_to == 1001  # the fake bot's first message id: the short text
+
+
+async def test_correction_whose_reply_telegram_dropped_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report, _ = await _run(SmokeBot(drop_replies=True), monkeypatch)
+    out = capsys.readouterr().out
+    assert not report.ok
+    assert "[FAIL] correction replies to the short text" in out
 
 
 async def test_plain_group_skips_the_topic_steps(
