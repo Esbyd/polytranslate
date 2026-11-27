@@ -662,3 +662,129 @@ async def test_outbox_relay_publishes_to_real_redis(
         await redis.delete(queue)
         await redis.aclose()
         await broker.shutdown()
+
+
+# --------------------------------------------------------------------------- translation (Phase 5)
+async def _dispatched_job(
+    factory: SessionFactory, store: DbListenerStore, user: int, message_id: int
+) -> int:
+    """Run the relay so the job is ``dispatched``, exactly as a worker would receive it."""
+    await OutboxRelay(factory, _FakePublisher(), config=RelayConfig(batch=1000)).run_once()
+    async with system_scope(factory) as scope:
+        job_id = await scope.session.scalar(
+            select(OutboxJob.id).where(
+                OutboxJob.user_id == user,
+                OutboxJob.dedup_key == kinds.dedup_key(kinds.TRANSLATE_MESSAGE, message_id),
+            )
+        )
+    assert job_id is not None
+    return job_id
+
+
+async def test_translation_worker_with_database(factory: SessionFactory) -> None:  # noqa: PLR0915
+    """FR-028..FR-035, DEC-03, DEC-05, NFR-009: per-language rows, usage, quota, idempotency."""
+    from decimal import Decimal
+
+    from polytranslate.db.models import (
+        Translation,
+        TranslationStatus,
+        TranslationUsage,
+        UserQuota,
+        UserTargetLanguage,
+    )
+    from polytranslate.translation.gateway import GatewayResult, TranslationGateway
+    from polytranslate.translation.providers import MockProvider
+    from polytranslate.translation.store import DbTranslationStore
+    from polytranslate.translation.worker import JobOutcome, TranslationWorker
+
+    listener = _listener_store(factory)
+    user = await _make_user(factory)
+    other = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+    async with tenant_scope(factory, user) as tenant:
+        await tenant.session.execute(
+            insert(UserTargetLanguage),
+            [
+                {"user_id": user, "lang": "de", "position": 0},
+                {"user_id": user, "lang": "fr", "position": 1},
+            ],
+        )
+    token = await listener.acquire(user, "proc", 30)
+    assert token is not None
+    first = await listener.record_new(user, token, source_id, _incoming(chat, 1, "Hello"))
+    assert first.message_id is not None
+    job_id = await _dispatched_job(factory, listener, user, first.message_id)
+
+    engine = MockProvider()
+    store = DbTranslationStore(factory)
+    worker = TranslationWorker(store, TranslationGateway([engine]))
+    assert await worker.handle(job_id) is JobOutcome.DONE
+    assert (await _job(factory, job_id)).status is OutboxStatus.DONE
+
+    async with tenant_scope(factory, user) as tenant:
+        rows = (
+            await tenant.session.execute(
+                select(Translation.target_lang, Translation.status, Translation.text)
+                .where(Translation.message_id == first.message_id)
+                .order_by(Translation.target_lang)
+            )
+        ).all()
+        usage = (await tenant.session.scalars(select(TranslationUsage))).all()
+    assert [tuple(r) for r in rows] == [
+        ("de", TranslationStatus.DONE, "[de] Hello"),
+        ("fr", TranslationStatus.DONE, "[fr] Hello"),
+    ]
+    assert sorted(u.target_lang for u in usage) == ["de", "fr"]
+    assert {u.job_id for u in usage} == {job_id}
+    assert len(engine.calls) == 2
+
+    # At-least-once delivery: the same job again changes nothing and bills nothing.
+    assert await worker.handle(job_id) is JobOutcome.ALREADY_FINISHED
+    ctx = await store.load_context(
+        user, first.message_id, now=datetime.now(UTC), shared_cache_enabled=True
+    )
+    assert ctx is not None
+    assert ctx.finished_langs == {"de", "fr"}
+    assert (ctx.usage.day_count, ctx.usage.month_count) == (2, 2)
+    late = GatewayResult(
+        text="other", provider="mock", model="echo", detected_source_lang=None,
+        input_units=5, output_units=5, cost_usd=Decimal(0), cached=False,
+    )  # fmt: skip
+    await store.save_result(ctx, "de", late, job_id=job_id, record_usage=True)
+    async with tenant_scope(factory, user) as tenant:
+        count = await tenant.session.scalar(select(func.count()).select_from(TranslationUsage))
+        kept = await tenant.session.scalar(
+            select(Translation.text).where(
+                Translation.message_id == first.message_id, Translation.target_lang == "de"
+            )
+        )
+    assert (count, kept) == (2, "[de] Hello")  # a done row is final, never billed twice
+
+    # RLS: another tenant sees neither the usage nor the message.
+    async with tenant_scope(factory, other) as tenant:
+        assert await tenant.session.scalar(select(func.count()).select_from(TranslationUsage)) == 0
+    assert (
+        await store.load_context(
+            other, first.message_id, now=datetime.now(UTC), shared_cache_enabled=True
+        )
+        is None
+    )
+
+    # Per-user override (DEC-05): 3 translations a day; 2 used, so only one more language.
+    async with tenant_scope(factory, user) as tenant:
+        tenant.session.add(UserQuota(user_id=user, daily_count=3))
+    second = await listener.record_new(user, token, source_id, _incoming(chat, 2, "Bye"))
+    assert second.message_id is not None
+    job2 = await _dispatched_job(factory, listener, user, second.message_id)
+    assert await worker.handle(job2) is JobOutcome.DONE
+    async with tenant_scope(factory, user) as tenant:
+        statuses = dict(
+            (
+                await tenant.session.execute(
+                    select(Translation.target_lang, Translation.error_code).where(
+                        Translation.message_id == second.message_id
+                    )
+                )
+            ).all()
+        )
+    assert statuses == {"de": None, "fr": "quota_daily_count"}

@@ -403,3 +403,36 @@ class OutboxRepository:
             .execution_options(synchronize_session=False)
         )
         return _rowcount(result) == 1
+
+    async def get(self, job_id: int) -> OutboxJob | None:
+        return await self._s.get(OutboxJob, job_id)
+
+    async def retry_later(self, job_id: int, *, delay_s: float, error_code: str) -> bool:
+        """The worker hit a temporary error: back to ``pending``, published again after the delay.
+
+        ``attempts`` already grew when the row was dispatched, so it counts worker attempts too.
+        """
+        result = await self._s.execute(
+            update(OutboxJob)
+            .where(OutboxJob.id == job_id, OutboxJob.status == OutboxStatus.DISPATCHED)
+            .values(
+                status=OutboxStatus.PENDING,
+                available_at=func.now() + timedelta(seconds=delay_s),
+                last_error_code=error_code[:64],
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return _rowcount(result) == 1
+
+    async def fail(self, job_id: int, *, error_code: str) -> bool:
+        """Dead-letter: the job will not be tried again."""
+        result = await self._s.execute(
+            update(OutboxJob)
+            .where(
+                OutboxJob.id == job_id,
+                OutboxJob.status.in_((OutboxStatus.PENDING, OutboxStatus.DISPATCHED)),
+            )
+            .values(status=OutboxStatus.FAILED, last_error_code=error_code[:64])
+            .execution_options(synchronize_session=False)
+        )
+        return _rowcount(result) == 1

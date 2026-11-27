@@ -12,6 +12,7 @@ See docs/adr/0004-configuration-and-secrets.md.
 from __future__ import annotations
 
 import os
+from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +32,8 @@ DEFAULT_SECRETS_DIR: Final = "/run/secrets"
 
 _MIN_PROD_SECRET_LEN: Final = 16
 _WEAK_SECRETS: Final = frozenset({"password", "postgres", "redis", "secret", "changeme", "admin"})
+# Paid engines are added only after the product owner allows paid usage (SRS appendix B).
+KNOWN_PROVIDERS: Final = frozenset({"mock", "libretranslate"})
 
 
 class Environment(StrEnum):
@@ -86,6 +89,34 @@ class Settings(BaseSettings):
     bot_token: SecretStr | None = None
     admin_ids: Annotated[tuple[PositiveInt, ...], NoDecode] = ()
 
+    # --- translation gateway (Phase 5, ADR-0012) ----------------------------
+    # Engines in fallback order. "mock" is offline and refused in prod.
+    translation_providers: Annotated[tuple[str, ...], NoDecode] = ("mock",)
+    libretranslate_url: str | None = None  # e.g. http://libretranslate:5000 (self-hosted)
+    libretranslate_api_key: SecretStr | None = None
+    # Copy prices from the provider's official price page; never guessed (Phase 0 report, 9).
+    libretranslate_usd_per_m_chars: Decimal = Field(default=Decimal(0), ge=0)
+    translation_timeout_s: float = Field(default=30.0, gt=0, le=300)
+    translation_max_input_chars: PositiveInt = 20_000
+    translation_cache_ttl_s: int = Field(default=7 * 24 * 3600, ge=0)
+    shared_cache_enabled: bool = True  # admin switch for the public-channel cache (P0-07)
+    translation_worker_concurrency: int = Field(default=8, ge=1, le=256)
+
+    # --- default usage limits per user, UTC day / month (DEC-05, P0-03) ------
+    quota_daily_count: int | None = Field(default=None, ge=0)
+    quota_monthly_count: int | None = Field(default=None, ge=0)
+    quota_daily_usd: Decimal | None = Field(default=None, ge=0)
+    quota_monthly_usd: Decimal | None = Field(default=None, ge=0)
+    quota_warn_ratio: Decimal = Field(default=Decimal("0.8"), gt=0, le=1)
+
+    @field_validator("translation_providers", mode="before")
+    @classmethod
+    def _parse_providers(cls, value: object) -> object:
+        if isinstance(value, str):
+            parts = (part.strip().lower() for part in value.replace(";", ",").split(","))
+            return tuple(part for part in parts if part)
+        return value
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalise_log_level(cls, value: object) -> object:
@@ -106,6 +137,20 @@ class Settings(BaseSettings):
         if (self.telegram_api_id is None) != (self.telegram_api_hash is None):
             raise ValueError("TELEGRAM_API_ID and TELEGRAM_API_HASH must be set together")
 
+        if not self.translation_providers:
+            raise ValueError("TRANSLATION_PROVIDERS must name at least one engine")
+        unknown = sorted(set(self.translation_providers) - KNOWN_PROVIDERS)
+        if unknown:
+            raise ValueError(f"TRANSLATION_PROVIDERS: unknown engine(s): {', '.join(unknown)}")
+        if len(set(self.translation_providers)) != len(self.translation_providers):
+            raise ValueError("TRANSLATION_PROVIDERS lists an engine twice")
+        if "libretranslate" in self.translation_providers and not self.libretranslate_url:
+            raise ValueError("LIBRETRANSLATE_URL is required when libretranslate is enabled")
+        if self.libretranslate_url and not self.libretranslate_url.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("LIBRETRANSLATE_URL must start with http:// or https://")
+
         if self.session_keys is not None:
             try:
                 KeyRing.from_secret(self.session_keys)
@@ -114,19 +159,25 @@ class Settings(BaseSettings):
                 raise ValueError(f"SESSION_KEYS is invalid: {exc}") from None
 
         if self.environment is Environment.PROD:
-            problems: list[str] = []
-            for name, value in (("POSTGRES_PW", self.postgres_pw), ("REDIS_PW", self.redis_pw)):
-                if _is_weak(value.get_secret_value()):
-                    problems.append(f"{name} is too weak (min {_MIN_PROD_SECRET_LEN} chars)")
-            if self.log_level == "DEBUG":
-                problems.append("LOG_LEVEL=DEBUG is not allowed in prod")
-            if self.log_format is not LogFormat.JSON:
-                problems.append("LOG_FORMAT must be 'json' in prod")
-            if self.session_keys is None:
-                problems.append("SESSION_KEYS is required in prod")
+            problems = self._prod_problems()
             if problems:
                 raise ValueError("; ".join(problems))
         return self
+
+    def _prod_problems(self) -> list[str]:
+        problems: list[str] = []
+        if "mock" in self.translation_providers:
+            problems.append("TRANSLATION_PROVIDERS must not contain 'mock' in prod")
+        for name, value in (("POSTGRES_PW", self.postgres_pw), ("REDIS_PW", self.redis_pw)):
+            if _is_weak(value.get_secret_value()):
+                problems.append(f"{name} is too weak (min {_MIN_PROD_SECRET_LEN} chars)")
+        if self.log_level == "DEBUG":
+            problems.append("LOG_LEVEL=DEBUG is not allowed in prod")
+        if self.log_format is not LogFormat.JSON:
+            problems.append("LOG_FORMAT must be 'json' in prod")
+        if self.session_keys is None:
+            problems.append("SESSION_KEYS is required in prod")
+        return problems
 
     # --- derived values (kept secret-wrapped on purpose) ------------------
     def postgres_dsn(self, driver: str = "postgresql") -> SecretStr:
@@ -154,6 +205,17 @@ class Settings(BaseSettings):
             "telegram_api_configured": self.telegram_api_id is not None,
             "bot_token_configured": self.bot_token is not None,
             "admin_ids_count": len(self.admin_ids),
+            "translation_providers": list(self.translation_providers),
+            "libretranslate_api_key_configured": self.libretranslate_api_key is not None,
+            "shared_cache_enabled": self.shared_cache_enabled,
+            "quota_defaults": {
+                "daily_count": self.quota_daily_count,
+                "monthly_count": self.quota_monthly_count,
+                "daily_usd": None if self.quota_daily_usd is None else str(self.quota_daily_usd),
+                "monthly_usd": (
+                    None if self.quota_monthly_usd is None else str(self.quota_monthly_usd)
+                ),
+            },
             "session_key_versions": (
                 list(KeyRing.from_secret(self.session_keys).versions)
                 if self.session_keys is not None

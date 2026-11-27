@@ -36,12 +36,15 @@ TENANT_TABLES: Final[dict[str, str]] = {
     "job_outbox": "user_id",
     "deletion_requests": "user_id",
     "listener_leases": "user_id",  # revision 0002
+    "translation_usage": "user_id",  # revision 0003
+    "user_quotas": "user_id",  # revision 0003
 }
 
 # Tables created by later revisions. Revision 0001 is frozen and calls setup_sql(), so setup_sql()
 # must keep producing exactly the 0001 statements; each later revision calls table_sql() itself.
 LATER_TABLES: Final[dict[str, tuple[str, ...]]] = {
     "0002": ("listener_leases",),
+    "0003": ("translation_usage", "user_quotas"),
 }
 _LATER: Final = frozenset(t for tables in LATER_TABLES.values() for t in tables)
 # System-only: no tenant policy at all.

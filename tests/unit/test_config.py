@@ -119,11 +119,23 @@ def test_prod_requires_session_keys(make_settings: SettingsFactory) -> None:
 
 
 def test_prod_accepts_strong_config(make_settings: SettingsFactory) -> None:
+    # Phase 5: prod refuses the offline "mock" engine, so a real one must be configured.
     settings = make_settings(
-        environment="prod", postgres_pw=STRONG, redis_pw=STRONG, session_keys=KEYS
+        environment="prod",
+        postgres_pw=STRONG,
+        redis_pw=STRONG,
+        session_keys=KEYS,
+        translation_providers="libretranslate",
+        libretranslate_url="http://libretranslate:5000",
     )
     assert settings.environment is Environment.PROD
     assert settings.key_ring().active_version == 1
+    assert settings.translation_providers == ("libretranslate",)
+
+
+def test_prod_refuses_default_mock_engine(make_settings: SettingsFactory) -> None:
+    with pytest.raises(ValidationError, match="must not contain 'mock' in prod"):
+        make_settings(environment="prod", postgres_pw=STRONG, redis_pw=STRONG, session_keys=KEYS)
 
 
 def test_invalid_session_keys_fail_without_echo(make_settings: SettingsFactory) -> None:

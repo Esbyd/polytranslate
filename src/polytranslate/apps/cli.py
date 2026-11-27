@@ -6,6 +6,9 @@
 * ``polytranslate doctor``       - check connectivity to PostgreSQL and Redis
 * ``polytranslate migrate``      - run database migrations (upgrade / downgrade / current)
 * ``polytranslate telegram``     - manual Telegram login / status / logout (ADR-0010)
+* ``polytranslate listener``     - Telegram listener service (ADR-0011)
+* ``polytranslate relay``        - outbox relay service (ADR-0003)
+* ``polytranslate translator``   - translation worker service (ADR-0012)
 """
 
 from __future__ import annotations
@@ -71,6 +74,11 @@ def _build_parser() -> argparse.ArgumentParser:
         cmd.add_argument("--tg-user-id", type=int, required=True, help="Telegram user id")
         if name == "login":
             cmd.add_argument("--method", choices=("qr", "code"), default="qr")
+    listener = sub.add_parser("listener", help="run the Telegram listener service (ADR-0011)")
+    listener.add_argument("--shard-index", type=int, default=0)
+    listener.add_argument("--shard-count", type=int, default=1)
+    sub.add_parser("relay", help="run the outbox relay service (ADR-0003)")
+    sub.add_parser("translator", help="run the translation worker service (ADR-0012)")
     return parser
 
 
@@ -255,6 +263,35 @@ def _cmd_telegram(settings: Settings, args: argparse.Namespace) -> int:
     )
 
 
+_SERVICE_COMMANDS: Final = frozenset({"listener", "relay", "translator"})
+
+
+def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
+    # Imported lazily: service code pulls in Telethon, Taskiq and aiohttp.
+    from polytranslate.apps import services  # noqa: PLC0415
+
+    command = cast(str, args.command)
+    if command == "listener":
+        return asyncio.run(
+            services.run_listener(
+                settings,
+                shard_index=cast(int, args.shard_index),
+                shard_count=cast(int, args.shard_count),
+            )
+        )
+    if command == "relay":
+        return asyncio.run(services.run_relay(settings))
+    return asyncio.run(services.run_translator(settings))
+
+
+def _cmd_runtime(settings: Settings, args: argparse.Namespace) -> int:
+    if args.command == "migrate":
+        return _cmd_migrate(args)
+    if args.command in _SERVICE_COMMANDS:
+        return _cmd_service(settings, args)
+    return _cmd_telegram(settings, args)
+
+
 # Commands that work on local files and need no runtime configuration.
 _OFFLINE_COMMANDS: Final[dict[str, Callable[[argparse.Namespace], int]]] = {
     "gen-secrets": _cmd_gen_secrets,
@@ -283,9 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "doctor":
         ok = asyncio.run(_doctor(settings, wait_s=args.wait, timeout_s=args.timeout))
         return 0 if ok else 1
-    if args.command == "migrate":
-        return _cmd_migrate(args)
-    return _cmd_telegram(settings, args)
+    return _cmd_runtime(settings, args)
 
 
 if __name__ == "__main__":  # pragma: no cover

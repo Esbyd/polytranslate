@@ -7,7 +7,8 @@ Tenant isolation rules:
   never point at another tenant's parent;
 * PostgreSQL row-level security (see :mod:`polytranslate.db.rls`) is a second line of defence.
 
-Usage, pricing and quota tables arrive with the translation gateway (Phase 5).
+Usage and quota tables arrived with the translation gateway (Phase 5, revision 0003). Prices are
+configuration (ADR-0012); each usage row stores the cost computed at the time of the call.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import enum
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Final
 
 from sqlalchemy import (
@@ -26,6 +28,7 @@ from sqlalchemy import (
     Index,
     Integer,
     LargeBinary,
+    Numeric,
     Sequence,
     SmallInteger,
     UniqueConstraint,
@@ -448,6 +451,65 @@ class UserTargetLanguage(Base):
         UniqueConstraint("user_id", "position"),
         CheckConstraint("position >= 0", name="position_non_negative"),
         _lang_check("lang"),
+    )
+
+
+# --------------------------------------------------------------------------- usage & quotas
+USD = Numeric(18, 9)  # USD; fine enough for per-character prices
+
+
+class TranslationUsage(Base):
+    """One row per translation attempt that produced output (SRS section 10, DEC-05).
+
+    Never holds text. ``cached`` rows cost nothing but count towards the translation limit.
+    """
+
+    __tablename__ = "translation_usage"
+
+    id: Mapped[int] = _identity_pk()
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    # No FKs on purpose: messages, translations and jobs are cleaned up by TTL long before
+    # the month ends, but the month's usage must stay complete for the quota.
+    translation_id: Mapped[int | None]
+    job_id: Mapped[int | None]
+    provider: Mapped[str]
+    model: Mapped[str]
+    target_lang: Mapped[str]
+    input_units: Mapped[int] = mapped_column(server_default=text("0"))
+    output_units: Mapped[int] = mapped_column(server_default=text("0"))
+    cost_usd: Mapped[Decimal] = mapped_column(USD, server_default=text("0"))
+    cached: Mapped[bool] = mapped_column(server_default=false())
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("input_units >= 0", name="input_units_non_negative"),
+        CheckConstraint("output_units >= 0", name="output_units_non_negative"),
+        CheckConstraint("cost_usd >= 0", name="cost_non_negative"),
+        _lang_check("target_lang"),
+        Index("ix_translation_usage_user_id_created_at", "user_id", "created_at"),
+    )
+
+
+class UserQuota(Base):
+    """Per-user overrides of the default limits (DEC-05, P0-03). NULL: keep the default."""
+
+    __tablename__ = "user_quotas"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    daily_count: Mapped[int | None]
+    monthly_count: Mapped[int | None]
+    daily_usd: Mapped[Decimal | None] = mapped_column(USD)
+    monthly_usd: Mapped[Decimal | None] = mapped_column(USD)
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "coalesce(daily_count, 0) >= 0 AND coalesce(monthly_count, 0) >= 0"
+            " AND coalesce(daily_usd, 0) >= 0 AND coalesce(monthly_usd, 0) >= 0",
+            name="limits_non_negative",
+        ),
     )
 
 
