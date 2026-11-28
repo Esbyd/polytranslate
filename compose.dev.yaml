@@ -36,6 +36,52 @@ services:
       - ./src:/app/src:ro
       - media:/var/lib/polytranslate/media
 
+  listener:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+      - media:/var/lib/polytranslate/media
+
+  relay:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+
+  translator:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+
+  deliverer:
+    image: polytranslate:dev
+    build:
+      target: dev
+    environment:
+      ENVIRONMENT: dev
+      LOG_FORMAT: console
+      LOG_LEVEL: DEBUG
+    volumes:
+      - ./src:/app/src:ro
+      - media:/var/lib/polytranslate/media
+
   app-check:
     image: polytranslate:dev
     build:
@@ -70,7 +116,9 @@ services:
       # Enables tests/integration/test_libretranslate_live.py (ADR-0012).
       PT_LIBRETRANSLATE_URL: http://libretranslate:5000
     # session_keys: the `telegram` commands encrypt sessions with it (ADR-0008).
-    secrets: [postgres_pw, redis_pw, session_keys]
+    # postgres_pw: integration tests create a throw-away DB as the owner; postgres_app_pw: the
+    # tests then run as the runtime login, like the services.
+    secrets: [postgres_pw, postgres_app_pw, redis_pw, session_keys]
     networks: [data, egress]
     volumes:
       - ./src:/app/src:ro

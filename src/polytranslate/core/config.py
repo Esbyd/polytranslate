@@ -12,6 +12,7 @@ See docs/adr/0004-configuration-and-secrets.md.
 from __future__ import annotations
 
 import os
+import re
 from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
@@ -31,6 +32,7 @@ SECRETS_DIR_ENV: Final = "PT_SECRETS_DIR"
 DEFAULT_SECRETS_DIR: Final = "/run/secrets"
 
 _MIN_PROD_SECRET_LEN: Final = 16
+_ROLE_NAME: Final = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 _WEAK_SECRETS: Final = frozenset({"password", "postgres", "redis", "secret", "changeme", "admin"})
 # Paid engines are added only after the product owner allows paid usage (SRS appendix B).
 KNOWN_PROVIDERS: Final = frozenset({"mock", "libretranslate"})
@@ -72,7 +74,13 @@ class Settings(BaseSettings):
     postgres_port: int = Field(default=5432, ge=1, le=65535)
     postgres_db: str = "polytranslate"
     postgres_user: str = "polytranslate"
-    postgres_pw: SecretStr
+    # Owner login (superuser in the official image): `migrate`, backups and operators only.
+    # Long-running services get the runtime login below and never see this secret (Phase 9).
+    postgres_pw: SecretStr | None = None
+    # Runtime login (db/login_role.py): NOSUPERUSER, NOINHERIT, NOBYPASSRLS, may only SET ROLE
+    # to the RLS-bound application role. Created and kept in sync by `migrate upgrade`.
+    postgres_app_user: str = "polytranslate_runtime"
+    postgres_app_pw: SecretStr | None = None
 
     # --- Redis (internal Docker network only, AUTH mandatory) ------------
     redis_host: str = "redis"
@@ -123,12 +131,25 @@ class Settings(BaseSettings):
     # --- retention and cleanup (NFR-015, DEC-04) --------------------------------
     message_retention_days: int = Field(default=30, ge=1, le=3650)
     cleanup_every_s: float = Field(default=300.0, ge=10, le=86_400)
+    # --- monitoring and admin alerts (Phase 9, SRS section 12) ----------------
+    # The bot checks pipeline health this often and messages ADMIN_IDS on a problem.
+    monitor_every_s: float = Field(default=60.0, ge=10, le=3600)
+    alert_cooldown_s: float = Field(default=3600.0, ge=60, le=7 * 86_400)
+    alert_backlog_s: float = Field(default=300.0, ge=30, le=86_400)
     # --- default usage limits per user, UTC day / month (DEC-05, P0-03) ------
     quota_daily_count: int | None = Field(default=None, ge=0)
     quota_monthly_count: int | None = Field(default=None, ge=0)
     quota_daily_usd: Decimal | None = Field(default=None, ge=0)
     quota_monthly_usd: Decimal | None = Field(default=None, ge=0)
     quota_warn_ratio: Decimal = Field(default=Decimal("0.8"), gt=0, le=1)
+    # --- global cost ceiling across every user combined (Phase 9, S-11) ------
+    # Independent of each user's own limit; stops many users who each stay under their own
+    # cap but together still overspend. None: no global cap of that kind (risk accepted).
+    quota_global_daily_usd: Decimal | None = Field(default=None, ge=0)
+    quota_global_monthly_usd: Decimal | None = Field(default=None, ge=0)
+    # Operator-flipped stop: blocks every new translation without touching the database or
+    # redeploying. For an incident (a runaway provider bill) while the cause is found.
+    quota_kill_switch: bool = False
 
     @field_validator("translation_providers", mode="before")
     @classmethod
@@ -153,8 +174,27 @@ class Settings(BaseSettings):
             return (value,)
         return value
 
+    @field_validator("postgres_app_user")
+    @classmethod
+    def _check_role_name(cls, value: str) -> str:
+        if not _ROLE_NAME.fullmatch(value):
+            raise ValueError("must be a lower-case PostgreSQL identifier (a-z, 0-9, _)")
+        return value
+
+    def _check_postgres_logins(self) -> None:
+        if self.postgres_pw is None and self.postgres_app_pw is None:
+            raise ValueError("POSTGRES_PW or POSTGRES_APP_PW is required")
+        if self.postgres_app_user == self.postgres_user:
+            raise ValueError("POSTGRES_APP_USER must differ from POSTGRES_USER (the owner)")
+        if self.postgres_app_pw is not None:
+            value = self.postgres_app_pw.get_secret_value()
+            # Printable ASCII only: the SCRAM verifier is built without SASLprep.
+            if not value or not value.isascii() or not value.isprintable():
+                raise ValueError("POSTGRES_APP_PW must be printable ASCII")
+
     @model_validator(mode="after")
     def _validate_consistency(self) -> Self:
+        self._check_postgres_logins()
         if (self.telegram_api_id is None) != (self.telegram_api_hash is None):
             raise ValueError("TELEGRAM_API_ID and TELEGRAM_API_HASH must be set together")
 
@@ -197,8 +237,15 @@ class Settings(BaseSettings):
         problems: list[str] = []
         if "mock" in self.translation_providers:
             problems.append("TRANSLATION_PROVIDERS must not contain 'mock' in prod")
-        for name, value in (("POSTGRES_PW", self.postgres_pw), ("REDIS_PW", self.redis_pw)):
-            if _is_weak(value.get_secret_value()):
+        if self.postgres_app_pw is None:
+            problems.append("POSTGRES_APP_PW is required in prod (runtime database login)")
+        candidates = (
+            ("POSTGRES_PW", self.postgres_pw),
+            ("POSTGRES_APP_PW", self.postgres_app_pw),
+            ("REDIS_PW", self.redis_pw),
+        )
+        for name, value in candidates:
+            if value is not None and _is_weak(value.get_secret_value()):
                 problems.append(f"{name} is too weak (min {_MIN_PROD_SECRET_LEN} chars)")
         if self.log_level == "DEBUG":
             problems.append("LOG_LEVEL=DEBUG is not allowed in prod")
@@ -210,8 +257,22 @@ class Settings(BaseSettings):
 
     # --- derived values (kept secret-wrapped on purpose) ------------------
     def postgres_dsn(self, driver: str = "postgresql") -> SecretStr:
-        user = quote(self.postgres_user, safe="")
-        pw = quote(self.postgres_pw.get_secret_value(), safe="")
+        """Owner login: migrations, backups and admin tasks only."""
+        if self.postgres_pw is None:
+            raise ValueError(
+                "POSTGRES_PW (owner login) is not configured; only migrate and admin tasks need it"
+            )
+        return self._dsn(driver, self.postgres_user, self.postgres_pw)
+
+    def app_dsn(self, driver: str = "postgresql") -> SecretStr:
+        """Login of the services: the runtime role when configured, else the owner (dev only)."""
+        if self.postgres_app_pw is None:
+            return self.postgres_dsn(driver)
+        return self._dsn(driver, self.postgres_app_user, self.postgres_app_pw)
+
+    def _dsn(self, driver: str, user_name: str, login: SecretStr) -> SecretStr:
+        user = quote(user_name, safe="")
+        pw = quote(login.get_secret_value(), safe="")
         database = quote(self.postgres_db, safe="")
         host = f"{self.postgres_host}:{self.postgres_port}"
         return SecretStr(f"{driver}://{user}:{pw}@{host}/{database}")
@@ -230,6 +291,9 @@ class Settings(BaseSettings):
             "log_format": self.log_format.value,
             "postgres": f"{self.postgres_user}@{self.postgres_host}:{self.postgres_port}"
             f"/{self.postgres_db}",
+            "postgres_service_login": (
+                self.postgres_app_user if self.postgres_app_pw is not None else self.postgres_user
+            ),
             "redis": f"{self.redis_host}:{self.redis_port}/{self.redis_db}",
             "telegram_api_configured": self.telegram_api_id is not None,
             "bot_token_configured": self.bot_token is not None,

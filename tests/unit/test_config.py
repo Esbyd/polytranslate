@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from polytranslate.core.config import (
     SECRETS_DIR_ENV,
@@ -19,6 +19,11 @@ STRONG = "A" * 24
 KEYS = KeyRing({1: generate_key()}).serialize().get_secret_value().strip()
 
 
+def _owner_pw(settings: Settings) -> str:
+    assert settings.postgres_pw is not None
+    return settings.postgres_pw.get_secret_value()
+
+
 def test_defaults(make_settings: SettingsFactory) -> None:
     settings = make_settings()
     assert settings.environment is Environment.DEV
@@ -31,7 +36,49 @@ def test_db_credentials_are_required() -> None:
     with pytest.raises(ValidationError) as info:
         Settings(_env_file=None, _secrets_dir=None)
     missing = {err["loc"][0] for err in info.value.errors()}
-    assert {"postgres_pw", "redis_pw"} <= missing
+    assert "redis_pw" in missing
+    with pytest.raises(ValidationError, match="POSTGRES_PW or POSTGRES_APP_PW is required"):
+        Settings(_env_file=None, _secrets_dir=None, redis_pw=SecretStr("r"))
+
+
+def test_services_use_the_runtime_login(make_settings: SettingsFactory) -> None:
+    settings = make_settings(postgres_app_pw="app-secret")
+    app = settings.app_dsn().get_secret_value()
+    expected = "postgresql://polytranslate_runtime:" + "app-secret" + "@postgres:5432/polytranslate"
+    assert app == expected
+    assert settings.postgres_dsn().get_secret_value().startswith("postgresql://polytranslate:")
+    assert settings.safe_summary()["postgres_service_login"] == "polytranslate_runtime"
+    assert "app-secret" not in repr(settings) + str(settings.safe_summary())
+
+
+def test_without_runtime_secret_services_fall_back_to_owner(make_settings: SettingsFactory) -> None:
+    settings = make_settings()
+    assert settings.app_dsn().get_secret_value() == settings.postgres_dsn().get_secret_value()
+    assert settings.safe_summary()["postgres_service_login"] == "polytranslate"
+
+
+def test_runtime_only_settings_have_no_owner_dsn(make_settings: SettingsFactory) -> None:
+    settings = make_settings(postgres_pw=None, postgres_app_pw="app-secret")
+    assert settings.app_dsn().get_secret_value().startswith("postgresql://polytranslate_runtime:")
+    with pytest.raises(ValueError, match="owner login"):
+        settings.postgres_dsn()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"postgres_app_user": "Bad-Name"}, "lower-case PostgreSQL identifier"),
+        ({"postgres_app_user": "x; DROP ROLE y"}, "lower-case PostgreSQL identifier"),
+        ({"postgres_app_user": "polytranslate"}, "must differ from POSTGRES_USER"),
+        ({"postgres_app_pw": "päss"}, "printable ASCII"),
+        ({"postgres_app_pw": "a\nb"}, "printable ASCII"),
+    ],
+)
+def test_runtime_login_guards(
+    make_settings: SettingsFactory, overrides: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        make_settings(**overrides)
 
 
 def test_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -50,7 +97,7 @@ def test_reads_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_reads_dotenv_file() -> None:
     lines = ["POSTGRES_PW" + "=from-file", "REDIS_PW" + "=r", ""]
     Path(".env").write_text("\n".join(lines), encoding="utf-8")
-    assert get_settings().postgres_pw.get_secret_value() == "from-file"
+    assert _owner_pw(get_settings()) == "from-file"
 
 
 def test_reads_secret_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -60,7 +107,7 @@ def test_reads_secret_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     (secrets / "redis_pw").write_text("redis-from-secret-file", encoding="utf-8")
     monkeypatch.setenv(SECRETS_DIR_ENV, str(secrets))
     settings = get_settings()
-    assert settings.postgres_pw.get_secret_value() == "pg-from-secret-file"
+    assert _owner_pw(settings) == "pg-from-secret-file"
     assert settings.redis_pw.get_secret_value() == "redis-from-secret-file"
 
 
@@ -73,7 +120,7 @@ def test_environment_overrides_secret_files(
     (secrets / "redis_pw").write_text("from-file", encoding="utf-8")
     monkeypatch.setenv(SECRETS_DIR_ENV, str(secrets))
     monkeypatch.setenv("POSTGRES_PW", "from-env")
-    assert get_settings().postgres_pw.get_secret_value() == "from-env"
+    assert _owner_pw(get_settings()) == "from-env"
 
 
 def test_rejects_invalid_admin_ids(make_settings: SettingsFactory) -> None:
@@ -94,6 +141,8 @@ def test_telegram_credentials_must_come_together(make_settings: SettingsFactory)
     ("overrides", "message"),
     [
         ({"postgres_pw": "short"}, "POSTGRES_PW is too weak"),
+        ({"postgres_app_pw": "short"}, "POSTGRES_APP_PW is too weak"),
+        ({"postgres_app_pw": None}, "POSTGRES_APP_PW is required in prod"),
         ({"redis_pw": "change-me-please-now-123"}, "REDIS_PW is too weak"),
         ({"log_level": "DEBUG"}, "DEBUG is not allowed"),
         ({"log_format": "console"}, "LOG_FORMAT must be 'json'"),
@@ -105,6 +154,7 @@ def test_prod_guards(
     values = {
         "environment": "prod",
         "postgres_pw": STRONG,
+        "postgres_app_pw": STRONG + "app",
         "redis_pw": STRONG,
         "session_keys": KEYS,
     }
@@ -123,6 +173,7 @@ def test_prod_accepts_strong_config(make_settings: SettingsFactory) -> None:
     settings = make_settings(
         environment="prod",
         postgres_pw=STRONG,
+        postgres_app_pw=STRONG + "app",
         redis_pw=STRONG,
         session_keys=KEYS,
         translation_providers="libretranslate",

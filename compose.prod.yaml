@@ -60,6 +60,55 @@ services:
         limits:
           memory: 256m
 
+  listener:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  relay:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  translator:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  deliverer:
+    <<: *hardening
+    image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    environment:
+      ENVIRONMENT: prod
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      replicas: 1  # send limits are per process (delivery/ratelimit.py)
+      resources:
+        limits:
+          memory: 512m
+
   janitor:
     <<: *hardening
     image: polytranslate:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
@@ -68,6 +117,15 @@ services:
       LOG_FORMAT: json
       LOG_LEVEL: INFO
     deploy:
+      resources:
+        limits:
+          memory: 256m
+
+  backup:
+    <<: *hardening
+    image: polytranslate-backup:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    deploy:
+      replicas: 1  # one scheduler; two would write two dumps a day
       resources:
         limits:
           memory: 256m

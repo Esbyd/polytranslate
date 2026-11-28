@@ -19,13 +19,16 @@ import signal
 from typing import Any
 
 from polytranslate.core.config import Settings
+from polytranslate.core.heartbeat import heartbeat
 from polytranslate.core.logging import get_logger
 from polytranslate.db.engine import create_engine, create_session_factory
 from polytranslate.delivery.ratelimit import SendLimiter
 from polytranslate.delivery.store import DbDeliveryStore
 from polytranslate.delivery.worker import DeliveryConfig, DeliveryWorker
+from polytranslate.domain.health import Thresholds
 from polytranslate.jobs import kinds
 from polytranslate.jobs.outbox import OutboxRelay, RoutingPublisher, TaskiqPublisher, redis_broker
+from polytranslate.jobs.receiver import listen_until_stopped
 from polytranslate.listener.store import DbListenerStore
 from polytranslate.listener.worker import (
     ListenerConfig,
@@ -35,8 +38,9 @@ from polytranslate.listener.worker import (
 )
 from polytranslate.media.janitor import DbJanitorStore, Janitor, JanitorConfig
 from polytranslate.media.storage import MediaStorage
+from polytranslate.monitoring import DbHealthSource, Monitor, MonitorConfig, render_status
 from polytranslate.security.crypto import SessionCipher
-from polytranslate.translation.factory import build_gateway, default_limits
+from polytranslate.translation.factory import build_gateway, default_limits, global_limits
 from polytranslate.translation.store import DbTranslationStore
 from polytranslate.translation.worker import TranslationWorker, WorkerConfig
 
@@ -68,6 +72,25 @@ def janitor_config(settings: Settings) -> JanitorConfig:
     )
 
 
+def monitor_config(settings: Settings) -> MonitorConfig:
+    return MonitorConfig(
+        every_s=settings.monitor_every_s,
+        cooldown_s=settings.alert_cooldown_s,
+        thresholds=Thresholds(backlog_s=settings.alert_backlog_s),
+    )
+
+
+async def outbox_status(settings: Settings, *, check: bool) -> tuple[str, int]:
+    """``polytranslate outbox-status``: JSON counts and the alerts that hold now."""
+    thresholds = monitor_config(settings).thresholds
+    engine = create_engine(settings)
+    try:
+        snapshot = await DbHealthSource(create_session_factory(engine)).snapshot(thresholds)
+    finally:
+        await engine.dispose()
+    return render_status(snapshot, thresholds, check=check)
+
+
 async def run_janitor(settings: Settings) -> int:
     """TTL cleanup of temporary media and old pipeline rows (DEC-04, NFR-015)."""
     engine = create_engine(settings)
@@ -77,7 +100,8 @@ async def run_janitor(settings: Settings) -> int:
             MediaStorage(settings.media_dir),
             janitor_config(settings),
         )
-        await janitor.run(_stop_event())
+        async with heartbeat("janitor"):
+            await janitor.run(_stop_event())
     finally:
         await engine.dispose()
     return 0
@@ -118,7 +142,8 @@ async def run_listener(settings: Settings, *, shard_index: int, shard_count: int
         supervisor = ShardSupervisor(
             store, make_listener, shard_index=shard_index, shard_count=shard_count
         )
-        await supervisor.run(_stop_event())
+        async with heartbeat("listener"):
+            await supervisor.run(_stop_event())
     finally:
         await engine.dispose()
     return 0
@@ -138,7 +163,8 @@ async def run_relay(settings: Settings) -> int:
             {queue: TaskiqPublisher(broker) for queue, broker in brokers.items()}
         )
         relay = OutboxRelay(create_session_factory(engine), publisher)
-        await relay.run(_stop_event())
+        async with heartbeat("relay"):
+            await relay.run(_stop_event())
     finally:
         for broker in brokers.values():
             with contextlib.suppress(Exception):
@@ -171,6 +197,8 @@ def worker_config(settings: Settings) -> WorkerConfig:
         default_limits=default_limits(settings),
         warn_ratio=settings.quota_warn_ratio,
         shared_cache_enabled=settings.shared_cache_enabled,
+        global_limits=global_limits(settings),
+        kill_switch=settings.quota_kill_switch,
     )
 
 
@@ -191,17 +219,23 @@ async def run_translator(settings: Settings) -> int:
             config=worker_config(settings),
         )
         register_translation_tasks(broker, worker)
-        receiver = Receiver(
-            broker,
-            max_async_tasks=settings.translation_worker_concurrency,
-            propagate_exceptions=False,
-        )
+
+        async def listen(stop: asyncio.Event) -> None:
+            # A new receiver per attempt: one whose task group failed is not reusable.
+            receiver = Receiver(
+                broker,
+                max_async_tasks=settings.translation_worker_concurrency,
+                propagate_exceptions=False,
+            )
+            await receiver.listen(stop)
+
         log.info(
             "translator_started",
             providers=list(settings.translation_providers),
             concurrency=settings.translation_worker_concurrency,
         )
-        await receiver.listen(_stop_event())
+        async with heartbeat("translator"):
+            await listen_until_stopped(listen, _stop_event(), service="translator")
     finally:
         with contextlib.suppress(Exception):
             await broker.shutdown()
@@ -258,13 +292,18 @@ async def run_deliverer(settings: Settings) -> int:
             storage=MediaStorage(settings.media_dir),  # Phase 8: reads the shared media volume
         )
         register_delivery_tasks(broker, worker)
-        receiver = Receiver(
-            broker,
-            max_async_tasks=settings.delivery_worker_concurrency,
-            propagate_exceptions=False,
-        )
+
+        async def listen(stop: asyncio.Event) -> None:
+            receiver = Receiver(
+                broker,
+                max_async_tasks=settings.delivery_worker_concurrency,
+                propagate_exceptions=False,
+            )
+            await receiver.listen(stop)
+
         log.info("deliverer_started", concurrency=settings.delivery_worker_concurrency)
-        await receiver.listen(_stop_event())
+        async with heartbeat("deliverer"):
+            await listen_until_stopped(listen, _stop_event(), service="deliverer")
     finally:
         with contextlib.suppress(Exception):
             await broker.shutdown()
@@ -290,16 +329,28 @@ async def run_bot(settings: Settings) -> int:
     engine = create_engine(settings)
     app = None
     try:
+        factory = create_session_factory(engine)
         try:
-            app = await build_controller(
-                settings, create_session_factory(engine), AiogramMessenger(bot.client), bot
-            )
+            app = await build_controller(settings, factory, AiogramMessenger(bot.client), bot)
         except (BotConfigError, KeyRingError) as exc:
             # An expected setup problem: the reason names the setting, a traceback adds nothing.
             log.error("bot_not_configured", reason=str(exc))  # noqa: TRY400
             return 2
         log.info("bot_started", admins=len(settings.admin_ids))
-        await run_polling(bot.client, app.controller, _stop_event())
+        stop = _stop_event()
+        # Admin alerts (Phase 9) run next to polling and stop with it.
+        monitor = Monitor(
+            DbHealthSource(factory), bot, settings.admin_ids, monitor_config(settings)
+        )
+        monitor_task = asyncio.create_task(monitor.run(stop), name="monitor")
+        try:
+            async with heartbeat("bot"):
+                await run_polling(bot.client, app.controller, stop)
+        finally:
+            stop.set()
+            monitor_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await monitor_task
     finally:
         if app is not None:
             with contextlib.suppress(Exception):

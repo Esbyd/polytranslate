@@ -209,6 +209,30 @@ async def test_tenant_cannot_read_or_reference_other_tenant(factory: SessionFact
         assert (await DestinationRepository(tenant).get(dest_a.id)).title == "A"
 
 
+async def test_runtime_login_has_no_rights_of_its_own(db_settings: Settings) -> None:
+    """Services log in as the runtime role: without SET ROLE it can read nothing (NOINHERIT)."""
+    if db_settings.postgres_app_pw is None:
+        pytest.skip("postgres_app_pw is not configured: services use the owner login (dev)")
+    conn = await asyncpg.connect(dsn=db_settings.app_dsn().get_secret_value())
+    try:
+        flags = await conn.fetchrow(
+            "SELECT rolsuper, rolbypassrls, rolinherit, rolcreaterole, rolcreatedb "
+            "FROM pg_roles WHERE rolname = current_user"
+        )
+        assert flags is not None
+        assert tuple(flags) == (False, False, False, False, False)
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await conn.fetchval("SELECT count(*) FROM users")
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await conn.execute("CREATE TABLE runtime_may_not_create (id int)")
+        # The one thing it may do: become the RLS-bound application role.
+        async with conn.transaction():
+            await conn.execute(f"SET LOCAL ROLE {rls.APP_ROLE}")
+            assert await conn.fetchval("SELECT count(*) FROM users") == 0  # no scope, no rows
+    finally:
+        await conn.close()
+
+
 async def test_no_scope_sees_nothing(factory: SessionFactory) -> None:
     await _make_user(factory)
     async with factory() as session, session.begin():
@@ -223,7 +247,7 @@ async def _system_execute(factory: SessionFactory, sql: str) -> None:
 
 async def _owner_execute(settings: Settings, sql: str) -> None:
     """Runs as the connecting (owner) role, i.e. without the application role's limits."""
-    engine = create_engine(settings, poolclass=NullPool)
+    engine = create_engine(settings, owner=True, poolclass=NullPool)
     try:
         async with engine.begin() as conn:
             await conn.execute(select(func.set_config("app.system", "on", True)))
@@ -863,6 +887,67 @@ async def test_translation_worker_with_database(factory: SessionFactory) -> None
             ).all()
         )
     assert statuses == {"de": None, "fr": "quota_daily_count"}
+    async with tenant_scope(factory, user) as tenant:
+        open_reservations = await tenant.session.scalar(
+            select(func.count())
+            .select_from(TranslationUsage)
+            .where(TranslationUsage.reserved.is_(True))
+        )
+    assert open_reservations == 0  # S-11: every reservation was settled or released
+
+
+async def test_quota_reservation_is_atomic(factory: SessionFactory) -> None:
+    """S-11: parallel translators of one user cannot pass the same limit check together."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from polytranslate.db.models import TranslationUsage
+    from polytranslate.translation.quota import QuotaLimits, QuotaState, UsageTotals
+    from polytranslate.translation.store import DbTranslationStore
+    from polytranslate.translation.worker import TranslationContext
+
+    user = await _make_user(factory)
+    store = DbTranslationStore(factory)
+    ctx = TranslationContext(
+        user_id=user, message_id=1, text="x", is_deleted=False, settings_version=1,
+        source_lang=None, variant="standard", allow_third_party=False,
+        cache_scope=f"user:{user}", target_langs=("de",), finished_langs=frozenset(),
+        quota_override=QuotaLimits(), usage=UsageTotals(),
+    )  # fmt: skip
+    limits = QuotaLimits(daily_count=1, daily_usd=Decimal(1))
+    now = datetime.now(UTC)
+
+    async def reserve(job_id: int, lang: str, at: datetime = now) -> QuotaState:
+        decision = await store.reserve_quota(
+            ctx, lang, job_id=job_id, cost_usd=Decimal("0.5"), limits=limits,
+            warn_ratio=Decimal("0.8"), now=at,
+        )  # fmt: skip
+        return decision.check.state
+
+    # Many parallel reservations, one slot: exactly one wins.
+    states = await asyncio.gather(*(reserve(1000 + i, "de") for i in range(8)))
+    assert sum(s is not QuotaState.BLOCKED for s in states) == 1
+
+    async def open_rows() -> int:
+        async with tenant_scope(factory, user) as tenant:
+            count = await tenant.session.scalar(
+                select(func.count())
+                .select_from(TranslationUsage)
+                .where(TranslationUsage.reserved.is_(True))
+            )
+        return int(count or 0)
+
+    assert await open_rows() == 1
+    winner = 1000 + next(i for i, s in enumerate(states) if s is not QuotaState.BLOCKED)
+    # A retry of the same job and language replaces its reservation instead of adding one.
+    assert await reserve(winner, "de") is not QuotaState.BLOCKED
+    assert await open_rows() == 1
+    # Released: the slot is free again for another job.
+    await store.release_quota(ctx, "de", job_id=winner)
+    assert await open_rows() == 0
+    # A reservation left behind by a dead worker stops counting after the TTL.
+    assert await reserve(2000, "fr", at=now - timedelta(minutes=20)) is not QuotaState.BLOCKED
+    assert await reserve(2001, "fr") is not QuotaState.BLOCKED
 
 
 # --------------------------------------------------------------------------- delivery (Phase 6)
@@ -994,3 +1079,203 @@ async def test_delivery_worker_with_database(factory: SessionFactory) -> None:  
     assert not await store.update_destination(other, forum_id, bot_status=BotStatus.REMOVED)
     async with tenant_scope(factory, other) as tenant:
         assert await tenant.session.scalar(select(func.count()).select_from(Delivery)) == 0
+
+
+# --------------------------------------------------------------------------- end to end (Phase 9)
+async def test_end_to_end_text_and_media_flow(  # noqa: PLR0915
+    factory: SessionFactory, tmp_path: Any
+) -> None:
+    """SRS section 14: listener -> outbox -> translation -> delivery, for text and for media.
+
+    Only Telegram is faked; the database, the outbox relay and the media volume are real.
+    """
+    from pathlib import Path
+
+    from polytranslate.db.engine import tenant_scope as scope_of
+    from polytranslate.db.media import MediaRepository
+    from polytranslate.db.models import BotStatus, Translation, UserTargetLanguage
+    from polytranslate.delivery.ratelimit import SendLimiter
+    from polytranslate.delivery.store import DbDeliveryStore
+    from polytranslate.delivery.worker import DeliveryWorker
+    from polytranslate.jobs.outcome import JobOutcome
+    from polytranslate.media.storage import MediaStorage
+    from polytranslate.translation.gateway import TranslationGateway
+    from polytranslate.translation.providers import MockProvider
+    from polytranslate.translation.store import DbTranslationStore
+    from polytranslate.translation.worker import TranslationWorker
+    from tests.unit.test_delivery_worker import FakeBot
+
+    listener = DbListenerStore(
+        factory, SessionCipher(KeyRing({1: generate_key()})), media_max_bytes=10 * MB
+    )
+    user = await _make_user(factory)
+    source_id, chat = await _make_source(factory, user)
+    dest_chat = -(10**12) - _new_tg_id()
+    async with tenant_scope(factory, user) as tenant:
+        tenant.session.add(UserTargetLanguage(user_id=user, lang="de", position=0))
+        tenant.session.add(
+            DestinationGroup(
+                user_id=user, tg_chat_id=dest_chat, title="Dest", is_forum=False,
+                bot_status=BotStatus.OK, can_manage_topics=False,
+            )
+        )  # fmt: skip
+    token = await listener.acquire(user, "proc", 30)
+    assert token is not None
+
+    # 1. The listener stores a text message and a photo with a caption.
+    text_msg = await listener.record_new(user, token, source_id, _incoming(chat, 1, "Hello"))
+    photo = MediaInfo(
+        kind=MediaKind.PHOTO,
+        file_unique_id="photo:2",
+        size_bytes=4,
+        mime_type="image/jpeg",
+        file_name=None,
+    )
+    media_msg = await listener.record_new(
+        user, token, source_id, _incoming(chat, 2, "Look", has_media=True, media=photo)
+    )
+    assert text_msg.message_id is not None
+    assert media_msg.message_id is not None
+
+    # 2. The listener downloads the photo onto the media volume.
+    storage = MediaStorage(Path(tmp_path))
+    async with scope_of(factory, user) as tenant:
+        repo = MediaRepository(tenant, lease_token=token)
+        (pending,) = await repo.pending(10)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"\xff\xd8\xff\xd9"
+
+        relative = MediaStorage.relative_path(user, pending.media_id)
+        size = await storage.write(relative, chunks(), max_bytes=10 * MB)
+        assert await repo.stored(pending.media_id, path=relative, size_bytes=size, ttl_s=3600)
+
+    # 3. The relay publishes the translate jobs; the translator finishes both.
+    translator = TranslationWorker(
+        DbTranslationStore(factory), TranslationGateway([MockProvider()])
+    )
+    for message_id in (text_msg.message_id, media_msg.message_id):
+        job = await _dispatched_job(factory, listener, user, message_id)
+        assert await translator.handle(job) is JobOutcome.DONE
+
+    # 4. The relay publishes the delivery jobs; the deliverer posts both.
+    await OutboxRelay(factory, _FakePublisher(), config=RelayConfig(batch=1000)).run_once()
+    async with tenant_scope(factory, user) as tenant:
+        translation_ids = dict(
+            (
+                await tenant.session.execute(
+                    select(Translation.message_id, Translation.id).where(
+                        Translation.target_lang == "de"
+                    )
+                )
+            ).all()
+        )
+    bot = FakeBot()
+    deliverer = DeliveryWorker(DbDeliveryStore(factory), bot, SendLimiter(), storage=storage)
+    for message_id in (text_msg.message_id, media_msg.message_id):
+        async with system_scope(factory) as scope:
+            job_id = await scope.session.scalar(
+                select(OutboxJob.id).where(
+                    OutboxJob.user_id == user,
+                    OutboxJob.dedup_key
+                    == kinds.dedup_key(kinds.DELIVER_TRANSLATION, translation_ids[message_id]),
+                )
+            )
+        assert job_id is not None
+        assert await deliverer.handle(job_id) is JobOutcome.DONE
+        assert (await _job(factory, job_id)).status is OutboxStatus.DONE
+
+    # Text went out as a message, the photo as media with the translated caption.
+    assert [s.chat_id for s in bot.sent] == [dest_chat]
+    assert "[de] Hello" in bot.sent[0].text
+    assert [m.chat_id for m in bot.media] == [dest_chat]
+    assert len(bot.media[0].items) == 1
+    assert bot.media[0].caption is not None
+    assert "[de] Look" in bot.media[0].caption
+
+    # Every job of this user ended done: nothing is stuck in the outbox.
+    async with system_scope(factory) as scope:
+        statuses = (
+            await scope.session.scalars(select(OutboxJob.status).where(OutboxJob.user_id == user))
+        ).all()
+    assert statuses
+    assert set(statuses) == {OutboxStatus.DONE}
+
+
+# --------------------------------------------------------------------------- monitoring (Phase 9)
+async def test_health_snapshot_counts(factory: SessionFactory) -> None:
+    """SRS section 12: the counts behind outbox-status and the admin alerts.
+
+    Other tests share this database, so every check compares against a baseline.
+    """
+    from datetime import timedelta
+
+    from polytranslate.db.health import HealthRepository
+    from polytranslate.domain.health import Thresholds
+
+    th = Thresholds(stalled_after_s=600, recent_window_s=3600)
+
+    async def snap() -> Any:
+        async with system_scope(factory) as scope:
+            return await HealthRepository(scope).snapshot(th)
+
+    base = await snap()
+
+    # An active user with a session and a source but no listener lease is "unserved".
+    ring = KeyRing({1: generate_key()})
+    await _sync_keys(factory, ring)
+    user = await _make_user(factory)
+    await _make_source(factory, user)
+    async with tenant_scope(factory, user) as tenant:
+        await SessionRepository(tenant, SessionCipher(ring)).store(b"session")
+    assert (await snap()).unserved_users == base.unserved_users + 1
+    store = _listener_store(factory)
+    assert await store.acquire(user, "proc", 30) is not None
+    assert (await snap()).unserved_users == base.unserved_users
+
+    # A job dispatched long ago and never acknowledged is "stalled".
+    job_id = await _make_job(factory, store)
+    await _make_due(
+        factory,
+        job_id,
+        status=OutboxStatus.DISPATCHED,
+        dispatched_at=func.now() - timedelta(hours=1),
+    )
+    now = await snap()
+    assert now.stalled_dispatched == base.stalled_dispatched + 1
+    assert now.outbox.get("dispatched", 0) >= 1
+
+    # A pending job that has been due for an hour shows as backlog.
+    await _make_due(
+        factory, job_id, status=OutboxStatus.PENDING, available_at=func.now() - timedelta(hours=1)
+    )
+    now = await snap()
+    assert now.oldest_pending_s is not None
+    assert now.oldest_pending_s >= 3500
+    assert now.stalled_dispatched == base.stalled_dispatched
+
+    # A dead-lettered job counts as a recent failure.
+    await _make_due(factory, job_id, status=OutboxStatus.FAILED, available_at=func.now())
+    now = await snap()
+    assert now.failed_jobs_recent == base.failed_jobs_recent + 1
+    assert set(now.outbox) <= {status.value for status in OutboxStatus}
+
+    # Translations a quota limit stopped count their user once (DEC-05, quota alert).
+    from polytranslate.db.models import Translation, TranslationStatus
+
+    async with system_scope(factory) as scope:
+        owner = await scope.session.scalar(select(OutboxJob.user_id).where(OutboxJob.id == job_id))
+        assert owner is not None
+        message_id = await scope.session.scalar(
+            select(Message.id).where(Message.user_id == owner).limit(1)
+        )
+    assert message_id is not None
+    async with tenant_scope(factory, owner) as tenant:
+        for lang in ("de", "fr"):
+            tenant.session.add(
+                Translation(
+                    user_id=owner, message_id=message_id, target_lang=lang, settings_version=1,
+                    status=TranslationStatus.SKIPPED, error_code="quota_daily_usd",
+                )
+            )  # fmt: skip
+    assert (await snap()).quota_blocked_users == base.quota_blocked_users + 1

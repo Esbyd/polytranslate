@@ -33,8 +33,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-install-project
 COPY README.md ./
 COPY src ./src
+# --reinstall-package: uv caches the built project wheel by pyproject.toml, so without it a code
+# change with the same version would install a stale wheel from the cache mount.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable
+    uv sync --locked --no-dev --no-editable --reinstall-package polytranslate
 
 # ------------------------------------------------------------------ dev-builder (all deps)
 FROM builder AS dev-builder

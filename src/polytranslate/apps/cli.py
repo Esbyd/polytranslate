@@ -11,6 +11,9 @@
 * ``polytranslate translator``   - translation worker service (ADR-0012)
 * ``polytranslate deliverer``    - delivery worker service (Phase 6)
 * ``polytranslate bot``          - conversation bot, long polling (Phase 7)
+* ``polytranslate janitor``      - media / retention cleanup (Phase 8)
+* ``polytranslate healthcheck``  - Compose healthcheck from a service heartbeat (Phase 9)
+* ``polytranslate outbox-status`` - pipeline health counts and active alerts (Phase 9)
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from pydantic import ValidationError
 from redis.asyncio import Redis
 
 from polytranslate import __version__
+from polytranslate.core import heartbeat
 from polytranslate.core.config import Settings, get_settings
 from polytranslate.core.errors import KeyRingError
 from polytranslate.core.logging import configure_logging, get_logger
@@ -38,7 +42,7 @@ from polytranslate.security.keyring import KeyRing, generate_key
 
 _RETRY_INTERVAL_S: Final = 2.0
 SESSION_KEYS_FILE: Final = "session_keys"
-SECRET_FILES: Final = ("postgres_pw", "redis_pw", SESSION_KEYS_FILE)
+SECRET_FILES: Final = ("postgres_pw", "postgres_app_pw", "redis_pw", SESSION_KEYS_FILE)
 
 # (settings, per-check timeout in seconds) -> None; raises on failure.
 Check = Callable[[Settings, float], Awaitable[None]]
@@ -84,6 +88,14 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("deliverer", help="run the delivery worker service (Phase 6)")
     sub.add_parser("bot", help="run the conversation bot, long polling (Phase 7)")
     sub.add_parser("janitor", help="run the media / retention cleanup service (Phase 8)")
+    status = sub.add_parser(
+        "outbox-status", help="print pipeline health counts and the alerts that hold now"
+    )
+    status.add_argument("--check", action="store_true", help="exit 1 when an alert holds")
+    health = sub.add_parser("healthcheck", help="exit 0 when a service's heartbeat is fresh")
+    health.add_argument("service", choices=sorted(heartbeat.NAMES))
+    health.add_argument("--max-age", type=float, default=heartbeat.DEFAULT_MAX_AGE_S)
+    health.add_argument("--dir", type=Path, default=heartbeat.DEFAULT_DIR)
     return parser
 
 
@@ -164,7 +176,8 @@ def _format_validation_error(exc: ValidationError) -> str:
 
 
 async def _check_postgres(settings: Settings, timeout_s: float) -> None:
-    dsn = settings.postgres_dsn().get_secret_value()
+    # The login the services use (runtime role when configured).
+    dsn = settings.app_dsn().get_secret_value()
     conn = await asyncpg.connect(dsn=dsn, timeout=timeout_s)
     try:
         await conn.fetchval("SELECT 1")
@@ -297,18 +310,45 @@ def _cmd_service(settings: Settings, args: argparse.Namespace) -> int:
     return asyncio.run(services.run_translator(settings))
 
 
+def _cmd_outbox_status(settings: Settings, args: argparse.Namespace) -> int:
+    # Imported lazily: pulls in the database layer.
+    from polytranslate.apps import services  # noqa: PLC0415
+
+    text, code = asyncio.run(services.outbox_status(settings, check=bool(args.check)))
+    print(text)
+    return code
+
+
 def _cmd_runtime(settings: Settings, args: argparse.Namespace) -> int:
     if args.command == "migrate":
         return _cmd_migrate(args)
+    if args.command == "outbox-status":
+        return _cmd_outbox_status(settings, args)
     if args.command in _SERVICE_COMMANDS:
         return _cmd_service(settings, args)
     return _cmd_telegram(settings, args)
+
+
+def _cmd_healthcheck(args: argparse.Namespace) -> int:
+    """Compose healthcheck: reads only the local heartbeat file, prints one short line."""
+    path = heartbeat.heartbeat_path(cast(str, args.service), cast(Path, args.dir))
+    age = heartbeat.beat_age(path)
+    max_age = cast(float, args.max_age)
+    if age is None:
+        print(f"{args.service}: no heartbeat")
+        return 1
+    if age > max_age:
+        print(f"{args.service}: stale heartbeat ({age:.0f}s > {max_age:.0f}s)")
+        return 1
+    print(f"{args.service}: ok ({age:.0f}s)")
+    return 0
 
 
 # Commands that work on local files and need no runtime configuration.
 _OFFLINE_COMMANDS: Final[dict[str, Callable[[argparse.Namespace], int]]] = {
     "gen-secrets": _cmd_gen_secrets,
     "add-session-key": _cmd_add_session_key,
+    "healthcheck": _cmd_healthcheck,
 }
 
 

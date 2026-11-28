@@ -5,6 +5,7 @@ No database, no network: the store is an in-memory fake and the engine is ``Mock
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -19,7 +20,14 @@ from polytranslate.jobs.retry import RetryPolicy
 from polytranslate.translation.base import CostUnit, Price, ProviderError
 from polytranslate.translation.gateway import GatewayResult, TranslationGateway
 from polytranslate.translation.providers import MockProvider
-from polytranslate.translation.quota import QuotaLimits, UsageTotals
+from polytranslate.translation.quota import (
+    GlobalLimits,
+    QuotaLimits,
+    QuotaReservation,
+    QuotaState,
+    UsageTotals,
+    decide_reservation,
+)
 from polytranslate.translation.worker import (
     JobRef,
     TranslationContext,
@@ -80,9 +88,15 @@ class FakeStore:
     media_only: list[str] = field(default_factory=list)
     job_events: list[tuple[str, str]] = field(default_factory=list)
     retry_delays: list[float] = field(default_factory=list)
+    reserved: dict[tuple[int, str], Decimal] = field(default_factory=dict)
+    other_jobs: dict[int, JobRef] = field(default_factory=dict)
+    billed: list[Decimal] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
 
     async def load_job(self, job_id: int) -> JobRef | None:
-        return self.job if self.job is not None and self.job.job_id == job_id else None
+        if self.job is not None and self.job.job_id == job_id:
+            return self.job
+        return self.other_jobs.get(job_id)
 
     async def load_context(
         self, user_id: int, message_id: int, *, now: datetime, shared_cache_enabled: bool
@@ -99,9 +113,43 @@ class FakeStore:
         job_id: int,
         record_usage: bool,
     ) -> None:
+        self.reserved.pop((job_id, lang), None)  # settled: estimate replaced by real cost
         self.results[lang] = result
         if record_usage:
             self.usage.append(lang)
+            self.billed.append(result.cost_usd)
+
+    def totals(self) -> UsageTotals:
+        """Like the DB: real usage plus every open reservation."""
+        used = self.ctx.usage if self.ctx is not None else UsageTotals()
+        for cost in (*self.billed, *self.reserved.values()):
+            used = used.plus(cost)
+        return used
+
+    async def reserve_quota(
+        self,
+        ctx: TranslationContext,
+        lang: str,
+        *,
+        job_id: int,
+        cost_usd: Decimal,
+        limits: QuotaLimits,
+        warn_ratio: Decimal,
+        now: datetime,
+        global_limits: GlobalLimits | None = None,
+    ) -> QuotaReservation:
+        assert now == NOW
+        self.reserved.pop((job_id, lang), None)  # a retry replaces its own reservation
+        decision = decide_reservation(
+            limits, self.totals(), cost_usd=cost_usd, warn_ratio=warn_ratio
+        )
+        if decision.check.state is not QuotaState.BLOCKED:
+            self.reserved[job_id, lang] = cost_usd
+        return decision
+
+    async def release_quota(self, ctx: TranslationContext, lang: str, *, job_id: int) -> None:
+        self.reserved.pop((job_id, lang), None)
+        self.released.append(lang)
 
     async def save_status(
         self, ctx: TranslationContext, lang: str, status: TranslationStatus, error_code: str
@@ -241,6 +289,55 @@ async def test_temporary_failure_schedules_a_retry() -> None:
     assert len(store.retry_delays) == 1
     assert store.retry_delays[0] > 0
     assert store.statuses == {}
+    # S-11: a failed call gives its reservation back, nothing stays held.
+    assert store.released == ["de", "fr"]
+    assert store.reserved == {}
+
+
+async def test_reservation_is_settled_by_the_real_usage() -> None:
+    store = FakeStore()
+    assert await _worker(store).handle(JOB_ID) is JobOutcome.DONE
+    assert store.reserved == {}
+    assert store.released == []
+    assert store.totals().day_count == 2  # two real rows, no leftover estimate
+
+
+async def test_open_reservation_of_another_worker_counts_against_the_limit() -> None:
+    """S-11: a parallel translator's estimate is held, so this one cannot spend it too."""
+    store = FakeStore(ctx=_ctx(target_langs=("de",)))
+    store.reserved[JOB_ID + 1, "fr"] = Decimal(0)  # another job of the user is mid-call
+    worker = _worker(store, default_limits=QuotaLimits(daily_count=1))
+    assert await worker.handle(JOB_ID) is JobOutcome.DONE
+    assert store.statuses == {"de": (TranslationStatus.SKIPPED, "quota_daily_count")}
+    assert store.results == {}
+
+
+async def test_parallel_jobs_cannot_overspend_the_limit() -> None:
+    """S-11: two workers of the same user, run concurrently, share one limit of three."""
+    store = FakeStore(ctx=_ctx(target_langs=("de", "fr", "es", "it")))
+    limits = QuotaLimits(daily_count=3)
+    store.other_jobs[JOB_ID + 1] = _job(job_id=JOB_ID + 1)
+    first, second = _worker(store, default_limits=limits), _worker(store, default_limits=limits)
+    await asyncio.gather(first.handle(JOB_ID), second.handle(JOB_ID + 1))
+    assert store.totals().day_count == 3
+    assert len(store.usage) == 3
+    assert store.reserved == {}
+
+
+async def test_unexpected_engine_error_releases_the_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = FakeStore(ctx=_ctx(target_langs=("de",)))
+    worker = _worker(store)
+
+    async def boom(_request: object) -> GatewayResult:
+        raise RuntimeError("engine crashed")
+
+    monkeypatch.setattr(TranslationGateway, "translate", lambda _self, request: boom(request))
+    with pytest.raises(RuntimeError):
+        await worker.handle(JOB_ID)
+    assert store.released == ["de"]
+    assert store.reserved == {}
 
 
 async def test_last_attempt_marks_remaining_languages_failed() -> None:

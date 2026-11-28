@@ -7,10 +7,28 @@
 #   * PostgreSQL and Redis publish NO ports and live only on the internal "data" network.
 #   * Credentials come from files in ./secrets (create them with `polytranslate gen-secrets`),
 #     never from .env or this file.
-# Application services are added phase by phase (bot: Phase 7; listener, workers, relay and
-# scheduler follow).
+#   * Every long-running service writes a heartbeat; its healthcheck reads it
+#     (`polytranslate healthcheck <name>`), and a stalled event loop ends the process so the
+#     restart policy brings it back (Phase 9).
 
 name: polytranslate
+
+# Healthcheck timings shared by every long-running service. The heartbeat is written every 10 s
+# and counts as stale after 60 s (core/heartbeat.py).
+x-health: &health
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 60s
+
+# Long-running services start after the schema is in place.
+x-after-migrate: &after-migrate
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
 
 x-app: &app
   image: polytranslate:${PT_IMAGE_TAG:-local}
@@ -23,7 +41,9 @@ x-app: &app
   environment:
     POSTGRES_HOST: postgres
     REDIS_HOST: redis
-  secrets: [postgres_pw, redis_pw, session_keys]
+  # Services log in as the runtime role (postgres_app_pw, db/login_role.py): no superuser, no
+  # RLS bypass. Only `migrate` (and the backup) get the owner secret postgres_pw.
+  secrets: [postgres_app_pw, redis_pw, session_keys]
   networks: [data, egress]
   depends_on:
     postgres:
@@ -79,6 +99,9 @@ services:
   migrate:
     <<: *app
     command: ["migrate", "upgrade", "head"]
+    # The owner login applies the schema, then creates/refreshes the runtime login from
+    # postgres_app_pw (db/login_role.py).
+    secrets: [postgres_pw, postgres_app_pw, redis_pw, session_keys]
     # Settings validation needs every secret, but this job never leaves the internal network.
     networks: [data]
     depends_on:
@@ -92,13 +115,60 @@ services:
     <<: *app
     command: ["bot"]
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "bot"]
+    depends_on: *after-migrate
+
+  # Telegram listener (ADR-0011): reads sources through each user's MTProto session and writes
+  # incoming media to the shared "media" volume. Sharded by user: to run more than one, give
+  # each replica its own --shard-index and the same --shard-count.
+  listener:
+    <<: *app
+    command: ["listener", "--shard-index", "0", "--shard-count", "1"]
+    volumes:
+      - media:/var/lib/polytranslate/media
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "listener"]
+    depends_on: *after-migrate
+
+  # Outbox relay (ADR-0003): moves committed outbox rows to the Redis queues. Talks only to
+  # PostgreSQL and Redis, so it stays on the internal network.
+  relay:
+    <<: *app
+    command: ["relay"]
+    networks: [data]
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "relay"]
+    depends_on: *after-migrate
+
+  # Translation worker (ADR-0012): calls the translation providers, so it needs egress.
+  translator:
+    <<: *app
+    command: ["translator"]
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "translator"]
+    depends_on: *after-migrate
+
+  # Delivery worker (Phase 6/8): sends translations through the Bot API and reads media from the
+  # shared volume. Send limits are per process (delivery/ratelimit.py): keep ONE replica per
+  # bot token.
+  deliverer:
+    <<: *app
+    command: ["deliverer"]
+    volumes:
+      - media:/var/lib/polytranslate/media
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "deliverer"]
+    depends_on: *after-migrate
 
   # Media / retention cleanup (Phase 8, DEC-04). Removes expired temporary media from the shared
   # "media" volume and deletes old pipeline rows. Idempotent; one replica is enough. Only needs
@@ -111,10 +181,41 @@ services:
     volumes:
       - media:/var/lib/polytranslate/media
     restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: ["CMD", "polytranslate", "healthcheck", "janitor"]
+    depends_on: *after-migrate
+
+  # Daily encrypted database backup (Phase 9, DEC-08 / S-1, S-2). pg_dump is streamed into `age`
+  # with the operator's PUBLIC key (secrets/backup_recipients), so only encrypted files reach the
+  # "backups" volume; the private key never lives on this server. Its own small image (no app
+  # code, no session_keys), internal network only. Enable with COMPOSE_PROFILES=backup once
+  # secrets/backup_recipients exists. Runbook: docs/runbooks/backup-restore_FA.md
+  backup:
+    image: polytranslate-backup:${PT_IMAGE_TAG:-local}
+    build:
+      context: ./docker/backup
+    profiles: [backup]
+    command: ["loop"]
+    environment:
+      PGHOST: postgres
+      PGUSER: polytranslate
+      PGDATABASE: polytranslate
+      PT_BACKUP_AT: ${PT_BACKUP_AT:-03:00}
+      PT_BACKUP_KEEP_DAYS: ${PT_BACKUP_KEEP_DAYS:-14}
+    secrets: [postgres_pw, backup_recipients]
+    volumes:
+      - backups:/backups
+    networks: [data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/backup.sh", "check"]
+      interval: 5m
+      timeout: 10s
+      retries: 2
+      start_period: 15m
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
@@ -141,11 +242,16 @@ volumes:
   pgdata: {}
   redisdata: {}
   media: {}  # temporary media files, TTL-bounded (DEC-04); never backed up
+  backups: {}  # age-encrypted database dumps only (DEC-08); copy them off this server
 
 secrets:
-  postgres_pw:
+  postgres_pw:  # owner login: postgres initdb, migrate and backup only
     file: ./secrets/postgres_pw
+  postgres_app_pw:  # runtime login of the services (no superuser, no RLS bypass)
+    file: ./secrets/postgres_app_pw
   redis_pw:
     file: ./secrets/redis_pw
   session_keys:  # AES-256-GCM key ring for Telegram sessions (ADR-0008); app services only
     file: ./secrets/session_keys
+  backup_recipients:  # age PUBLIC key(s), one per line (age1...); backup service only
+    file: ./secrets/backup_recipients

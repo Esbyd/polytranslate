@@ -27,11 +27,16 @@ SessionFactory = async_sessionmaker[AsyncSession]
 _SET_ROLE = text(f"SET LOCAL ROLE {APP_ROLE}")
 
 
-def create_engine(settings: Settings, **kwargs: Any) -> AsyncEngine:
-    """Engine for the configured database. Bind parameters never appear in exceptions."""
+def create_engine(settings: Settings, *, owner: bool = False, **kwargs: Any) -> AsyncEngine:
+    """Engine for the configured database. Bind parameters never appear in exceptions.
+
+    Services connect with the runtime login (db/login_role.py); ``owner=True`` is for admin
+    paths and tests that must bypass the application role on purpose.
+    """
     options: dict[str, Any] = {"pool_pre_ping": True, "hide_parameters": True}
     options.update(kwargs)
-    dsn = settings.postgres_dsn("postgresql+asyncpg").get_secret_value()
+    login = settings.postgres_dsn if owner else settings.app_dsn
+    dsn = login("postgresql+asyncpg").get_secret_value()
     return _create_async_engine(dsn, **options)
 
 

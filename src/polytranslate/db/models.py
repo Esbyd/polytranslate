@@ -527,6 +527,8 @@ class TranslationUsage(Base):
     output_units: Mapped[int] = mapped_column(server_default=text("0"))
     cost_usd: Mapped[Decimal] = mapped_column(USD, server_default=text("0"))
     cached: Mapped[bool] = mapped_column(server_default=false())
+    # Phase 9 (S-11): an estimate held while the engine runs; replaced by the real row after.
+    reserved: Mapped[bool] = mapped_column(server_default=false())
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
     __table_args__ = (
@@ -535,6 +537,13 @@ class TranslationUsage(Base):
         CheckConstraint("cost_usd >= 0", name="cost_non_negative"),
         _lang_check("target_lang"),
         Index("ix_translation_usage_user_id_created_at", "user_id", "created_at"),
+        Index(
+            "uq_translation_usage_reservation",
+            "job_id",
+            "target_lang",
+            unique=True,
+            postgresql_where=text("reserved"),
+        ),
     )
 
 

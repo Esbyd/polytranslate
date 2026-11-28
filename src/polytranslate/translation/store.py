@@ -10,8 +10,9 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from polytranslate.db.engine import SessionFactory, SystemScope, Tenant, system_scope, tenant_scope
 from polytranslate.db.models import (
@@ -29,14 +30,30 @@ from polytranslate.db.models import (
     UserTargetLanguage,
 )
 from polytranslate.db.pipeline import OutboxRepository
+from polytranslate.db.rls import APP_ROLE
 from polytranslate.jobs import kinds
 from polytranslate.translation.cache import choose_scope
 from polytranslate.translation.gateway import GatewayResult
-from polytranslate.translation.quota import QuotaLimits, UsageTotals, period_starts
+from polytranslate.translation.quota import (
+    RESERVATION_TTL,
+    GlobalLimits,
+    QuotaCheck,
+    QuotaLimits,
+    QuotaReservation,
+    QuotaState,
+    UsageTotals,
+    decide_reservation,
+    period_starts,
+)
 from polytranslate.translation.worker import JobRef, TranslationContext
 
 _DEFAULT_VARIANT = "standard"
 _ZERO = Decimal(0)
+_RESERVED = "reserved"  # provider/model of a reservation row: no engine has answered yet
+_SET_ROLE = text(f"SET LOCAL ROLE {APP_ROLE}")
+# Postgres advisory lock, held only while a global cap is configured (S-11). Any value works;
+# fixed so every translator process agrees on which lock serialises the global check.
+_GLOBAL_QUOTA_LOCK_ID = 0x50545F51554F5441  # "PT_QUOTA"
 
 
 class DbTranslationStore:
@@ -156,6 +173,9 @@ class DbTranslationStore:
         record_usage: bool,
     ) -> None:
         async with tenant_scope(self._factory, ctx.user_id) as tenant:
+            # Settle (S-11): the estimate goes in the same transaction the real row comes in, so
+            # a parallel reservation sees either the estimate or the real cost, never neither.
+            await _drop_reservation(tenant, job_id, lang)
             translation_id = await _upsert_translation(
                 tenant, ctx, lang, TranslationStatus.DONE,
                 text=result.text, provider=result.provider, model=result.model, error_code=None,
@@ -180,6 +200,96 @@ class DbTranslationStore:
                     cached=result.cached,
                 )
             )
+
+    async def reserve_quota(
+        self,
+        ctx: TranslationContext,
+        lang: str,
+        *,
+        job_id: int,
+        cost_usd: Decimal,
+        limits: QuotaLimits,
+        warn_ratio: Decimal,
+        now: datetime,
+        global_limits: GlobalLimits | None = None,
+    ) -> QuotaReservation:
+        """Check and reserve one translation atomically (S-11).
+
+        The owner's ``users`` row is locked first, so reservations of the same user are
+        serialised across all translator processes; other users are not held up.
+
+        When ``global_limits`` is active, every reservation (of every user) first takes a
+        Postgres advisory lock, so the global totals read here and the row written below can
+        never race with another user's reservation. Inactive (the default): no cross-user lock,
+        no extra query - the common case costs nothing beyond the per-user check it already did.
+        """
+        if global_limits is not None and global_limits.active:
+            async with self._factory() as lock_session:
+                await lock_session.execute(
+                    text("SELECT pg_advisory_lock(:id)"), {"id": _GLOBAL_QUOTA_LOCK_ID}
+                )
+                try:
+                    await lock_session.execute(_SET_ROLE)
+                    await lock_session.execute(select(func.set_config("app.system", "on", True)))
+                    global_used = await _global_usage_totals(lock_session, now)
+                    return await self._reserve_locked(
+                        ctx, lang, job_id=job_id, cost_usd=cost_usd, limits=limits,
+                        warn_ratio=warn_ratio, now=now, global_limits=global_limits,
+                        global_used=global_used,
+                    )  # fmt: skip
+                finally:
+                    await lock_session.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": _GLOBAL_QUOTA_LOCK_ID}
+                    )
+        return await self._reserve_locked(
+            ctx, lang, job_id=job_id, cost_usd=cost_usd, limits=limits, warn_ratio=warn_ratio,
+            now=now, global_limits=None, global_used=None,
+        )  # fmt: skip
+
+    async def _reserve_locked(
+        self,
+        ctx: TranslationContext,
+        lang: str,
+        *,
+        job_id: int,
+        cost_usd: Decimal,
+        limits: QuotaLimits,
+        warn_ratio: Decimal,
+        now: datetime,
+        global_limits: GlobalLimits | None,
+        global_used: UsageTotals | None,
+    ) -> QuotaReservation:
+        async with tenant_scope(self._factory, ctx.user_id) as tenant:
+            s = tenant.session
+            owner = await s.scalar(select(User.id).where(User.id == ctx.user_id).with_for_update())
+            if owner is None:
+                return QuotaReservation(QuotaCheck(QuotaState.BLOCKED, "user_gone"))
+            # A retry of the same job replaces its own stale reservation, never adds a second.
+            await _drop_reservation(tenant, job_id, lang)
+            decision = decide_reservation(
+                limits, await _usage_totals(tenant, now), cost_usd=cost_usd,
+                warn_ratio=warn_ratio, global_limits=global_limits, global_used=global_used,
+            )  # fmt: skip
+            if decision.check.state is QuotaState.BLOCKED:
+                return decision
+            s.add(
+                TranslationUsage(
+                    user_id=ctx.user_id,
+                    job_id=job_id,
+                    provider=_RESERVED,
+                    model=_RESERVED,
+                    target_lang=lang,
+                    cost_usd=cost_usd,
+                    reserved=True,
+                    created_at=now,
+                )
+            )
+            return decision
+
+    async def release_quota(self, ctx: TranslationContext, lang: str, *, job_id: int) -> None:
+        """The engine produced nothing: give the reserved estimate back."""
+        async with tenant_scope(self._factory, ctx.user_id) as tenant:
+            await _drop_reservation(tenant, job_id, lang)
 
     async def save_status(
         self, ctx: TranslationContext, lang: str, status: TranslationStatus, error_code: str
@@ -263,9 +373,24 @@ async def _quota_override(tenant: Tenant) -> QuotaLimits:
     )
 
 
+async def _drop_reservation(tenant: Tenant, job_id: int, lang: str) -> None:
+    await tenant.session.execute(
+        delete(TranslationUsage).where(
+            TranslationUsage.user_id == tenant.user_id,
+            TranslationUsage.job_id == job_id,
+            TranslationUsage.target_lang == lang,
+            TranslationUsage.reserved.is_(True),
+        )
+    )
+
+
 async def _usage_totals(tenant: Tenant, now: datetime) -> UsageTotals:
+    """Real usage plus the open reservations of the user (S-11); stale ones are ignored."""
     day_start, month_start = period_starts(now)
     in_day = TranslationUsage.created_at >= day_start
+    live = TranslationUsage.reserved.is_(False) | (
+        TranslationUsage.created_at >= now - RESERVATION_TTL
+    )
     row = (
         await tenant.session.execute(
             select(
@@ -276,6 +401,7 @@ async def _usage_totals(tenant: Tenant, now: datetime) -> UsageTotals:
             ).where(
                 TranslationUsage.user_id == tenant.user_id,
                 TranslationUsage.created_at >= month_start,
+                live,
             )
         )
     ).one()
@@ -286,6 +412,29 @@ async def _usage_totals(tenant: Tenant, now: datetime) -> UsageTotals:
         day_usd=Decimal(day_usd),
         month_usd=Decimal(month_usd),
     )
+
+
+async def _global_usage_totals(session: AsyncSession, now: datetime) -> UsageTotals:
+    """Like :func:`_usage_totals`, across every user (S-11 global cap).
+
+    Called only while ``_GLOBAL_QUOTA_LOCK_ID`` is held, in system scope (RLS: ``app.system``).
+    Only the day/month USD totals matter for :class:`GlobalLimits`; counts are left at 0.
+    """
+    day_start, month_start = period_starts(now)
+    in_day = TranslationUsage.created_at >= day_start
+    live = TranslationUsage.reserved.is_(False) | (
+        TranslationUsage.created_at >= now - RESERVATION_TTL
+    )
+    row = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(TranslationUsage.cost_usd), _ZERO),
+                func.coalesce(func.sum(TranslationUsage.cost_usd).filter(in_day), _ZERO),
+            ).where(TranslationUsage.created_at >= month_start, live)
+        )
+    ).one()
+    month_usd, day_usd = row
+    return UsageTotals(day_usd=Decimal(day_usd), month_usd=Decimal(month_usd))
 
 
 __all__ = ["DbTranslationStore", "SystemScope"]

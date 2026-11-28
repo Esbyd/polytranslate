@@ -234,8 +234,12 @@ class FakeClient:
         await self.handler(event)
 
 
-async def eventually(check: Callable[[], bool], limit_s: float = 2.0) -> None:
-    """Poll a condition on fake state that has no event of its own to wait on."""
+async def eventually(check: Callable[[], bool], limit_s: float = 10.0) -> None:
+    """Poll a condition on fake state that has no event of its own to wait on.
+
+    ``limit_s`` is only a ceiling: a passing check returns at once. It is generous because a
+    loaded machine (Docker running next to the suite) once missed a 2 s limit on a reconnect.
+    """
     async with asyncio.timeout(limit_s):
         while not check():  # noqa: ASYNC110 - test helper polling plain attributes
             await asyncio.sleep(0.005)

@@ -39,11 +39,11 @@ from polytranslate.translation.gateway import (
     TranslationGateway,
 )
 from polytranslate.translation.quota import (
+    GlobalLimits,
     QuotaLimits,
+    QuotaReservation,
     QuotaState,
     UsageTotals,
-    check_quota,
-    remaining_usd,
 )
 
 log = get_logger("polytranslate.translation.worker")
@@ -98,6 +98,23 @@ class TranslationStore(Protocol):
         record_usage: bool,
     ) -> None: ...
 
+    async def reserve_quota(
+        self,
+        ctx: TranslationContext,
+        lang: str,
+        *,
+        job_id: int,
+        cost_usd: Decimal,
+        limits: QuotaLimits,
+        warn_ratio: Decimal,
+        now: datetime,
+        global_limits: GlobalLimits | None = None,
+    ) -> QuotaReservation:
+        """S-11: check the limits and hold ``cost_usd`` for ``lang`` in one atomic step."""
+
+    async def release_quota(self, ctx: TranslationContext, lang: str, *, job_id: int) -> None:
+        """Give an unused reservation back (the engine produced nothing)."""
+
     async def save_status(
         self, ctx: TranslationContext, lang: str, status: TranslationStatus, error_code: str
     ) -> None: ...
@@ -119,6 +136,11 @@ class WorkerConfig:
     shared_cache_enabled: bool = True
     max_attempts: int = 8
     retry: RetryPolicy = _JOB_RETRY
+    # --- Phase 9, S-11: economic DoS hardening, beyond the atomic per-user reservation ----
+    global_limits: GlobalLimits = field(default_factory=GlobalLimits)
+    # An operator-flipped stop: checked here, never in the database, so it still works when
+    # the incident is the database itself and needs no migration or redeploy.
+    kill_switch: bool = False
 
     def __post_init__(self) -> None:
         if self.max_attempts < 1:
@@ -222,13 +244,27 @@ class TranslationWorker:
         """Returns the languages that need another attempt and the last temporary error."""
         cfg = self._config
         limits = cfg.default_limits.overridden_by(ctx.quota_override)
-        used = ctx.usage
         text = ctx.text or ""
         retry_langs: list[str] = []
         retry_code = ""
         for lang in langs:
+            if cfg.kill_switch:
+                # S-11: an operator-flipped stop. No reservation, no DB round trip: it must
+                # work even when the incident is the database.
+                await self._store.save_status(
+                    ctx, lang, TranslationStatus.SKIPPED, "quota_kill_switch"
+                )
+                log.warning("quota_blocked", user_id=ctx.user_id, limit="kill_switch")
+                continue
             estimate = self._gateway.estimate_cost(text, allow_third_party=ctx.allow_third_party)
-            check = check_quota(limits, used, cost_usd=estimate, warn_ratio=cfg.warn_ratio)
+            # S-11: check and reserve in one locked step, so parallel translators of the same
+            # user cannot pass the same check and overspend the limit together. When a global
+            # cap is configured, the store also serialises against every other user.
+            reservation = await self._store.reserve_quota(
+                ctx, lang, job_id=job.job_id, cost_usd=estimate, limits=limits,
+                warn_ratio=cfg.warn_ratio, now=self._clock(), global_limits=cfg.global_limits,
+            )  # fmt: skip
+            check = reservation.check
             if check.state is QuotaState.BLOCKED:
                 await self._store.save_status(
                     ctx, lang, TranslationStatus.SKIPPED, f"quota_{check.limit}"
@@ -244,11 +280,12 @@ class TranslationWorker:
                 source_lang=ctx.source_lang,
                 variant=ctx.variant,
                 allow_third_party=ctx.allow_third_party,
-                budget_usd=remaining_usd(limits, used),
+                budget_usd=reservation.budget_usd,
             )
             try:
                 result = await self._gateway.translate(request)
             except TranslationFailedError as exc:
+                await self._store.release_quota(ctx, lang, job_id=job.job_id)
                 if exc.retryable:
                     retry_langs.append(lang)
                     retry_code = exc.code
@@ -262,12 +299,14 @@ class TranslationWorker:
                 log.warning("translation_failed", user_id=ctx.user_id, code=exc.code,
                             failures=list(exc.failures))  # fmt: skip
                 continue
-            counted = result.provider != PASSTHROUGH
+            except Exception:
+                # Unexpected: hand the estimate back; if even that fails, the TTL frees it.
+                await self._store.release_quota(ctx, lang, job_id=job.job_id)
+                raise
+            # Settles the reservation: the estimate is replaced by the real usage row.
             await self._store.save_result(
-                ctx, lang, result, job_id=job.job_id, record_usage=counted
+                ctx, lang, result, job_id=job.job_id, record_usage=result.provider != PASSTHROUGH
             )
-            if counted:
-                used = used.plus(result.cost_usd)
             log.info(
                 "translation_done", user_id=ctx.user_id, provider=result.provider,
                 cached=result.cached, cost_usd=str(result.cost_usd),

@@ -9,7 +9,7 @@ from polytranslate.translation.base import CostUnit, Price, Provider
 from polytranslate.translation.cache import RedisCache, TranslationCache
 from polytranslate.translation.gateway import GatewayConfig, TranslationGateway
 from polytranslate.translation.providers import LibreTranslateProvider, MockProvider
-from polytranslate.translation.quota import QuotaLimits
+from polytranslate.translation.quota import GlobalLimits, QuotaLimits
 
 
 def build_providers(settings: Settings) -> list[Provider]:
@@ -53,4 +53,11 @@ def default_limits(settings: Settings) -> QuotaLimits:
         monthly_count=settings.quota_monthly_count,
         daily_usd=settings.quota_daily_usd,
         monthly_usd=settings.quota_monthly_usd,
+    )
+
+
+def global_limits(settings: Settings) -> GlobalLimits:
+    return GlobalLimits(
+        daily_usd=settings.quota_global_daily_usd,
+        monthly_usd=settings.quota_global_monthly_usd,
     )
