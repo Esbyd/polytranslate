@@ -17,10 +17,11 @@
 ## Translation engines
 
 The current implementation includes:
+- **Ollama** — self-hosted LLM inference through Ollama's `/api/chat` endpoint. Configure the server URL and model through environment variables; no cloud API key is required.
 - **LibreTranslate** — self-hosted translation service through its HTTP API.
 - **Mock provider** — deterministic test/development provider; it is rejected in production.
 
-Paid LLM/API providers are **not included yet**. Do not assume that an LLM engine, automatic language detection quality, or a paid-provider integration is available until it is implemented and documented.
+Ollama is optional and is not bundled into the application image or Compose stack: operators install and manage the Ollama runtime and model separately. The application connects to it over a private network. Never expose an unauthenticated Ollama port (default `11434`) directly to the public internet.
 
 ## Architecture
 
@@ -70,6 +71,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/ins
 ```
 
 The installer installs Docker if needed, clones the public repository, creates a local `.env`, asks for Telegram credentials without echoing hidden values, generates local secret files, runs migrations, checks connectivity, and starts the services.
+
+For Ollama-backed translation, install Ollama separately on a host with suitable CPU/GPU resources, pull your chosen model, and set these values in the server's local `.env` (do not commit that file):
+
+```dotenv
+TRANSLATION_PROVIDERS=ollama
+OLLAMA_URL=http://ollama-host:11434
+OLLAMA_MODEL=qwen3.5:9b
+OLLAMA_MAX_CHARS=6000
+OLLAMA_NUM_CTX=8192
+TRANSLATION_TIMEOUT_S=120
+```
+
+Use the actual private address reachable from the `translator` container. For a model on the same Docker network, use its service name; for a model on another VPS, use a private VPN/tunnel address and firewall the Ollama port. The example model is only an example; choose a model that is already available on your Ollama host. Set `TRANSLATION_PROVIDERS=ollama,libretranslate` to use LibreTranslate as a fallback.
 
 For manual setup, follow:
 - [Operations runbook (Persian)](docs/runbooks/operations_FA.md)

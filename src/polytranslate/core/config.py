@@ -35,7 +35,7 @@ _MIN_PROD_SECRET_LEN: Final = 16
 _ROLE_NAME: Final = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 _WEAK_SECRETS: Final = frozenset({"password", "postgres", "redis", "secret", "changeme", "admin"})
 # Paid engines are added only after the product owner allows paid usage (SRS appendix B).
-KNOWN_PROVIDERS: Final = frozenset({"mock", "libretranslate"})
+KNOWN_PROVIDERS: Final = frozenset({"mock", "libretranslate", "ollama"})
 
 
 class Environment(StrEnum):
@@ -104,6 +104,11 @@ class Settings(BaseSettings):
     libretranslate_api_key: SecretStr | None = None
     # Copy prices from the provider's official price page; never guessed (Phase 0 report, 9).
     libretranslate_usd_per_m_chars: Decimal = Field(default=Decimal(0), ge=0)
+    # Self-hosted Ollama OpenAI-like local inference endpoint (e.g. http://ollama:11434).
+    ollama_url: str | None = None
+    ollama_model: str | None = None
+    ollama_max_chars: PositiveInt = 6000
+    ollama_num_ctx: PositiveInt = 8192
     translation_timeout_s: float = Field(default=30.0, gt=0, le=300)
     translation_max_input_chars: PositiveInt = 20_000
     translation_cache_ttl_s: int = Field(default=7 * 24 * 3600, ge=0)
@@ -192,6 +197,14 @@ class Settings(BaseSettings):
             if not value or not value.isascii() or not value.isprintable():
                 raise ValueError("POSTGRES_APP_PW must be printable ASCII")
 
+    def _check_ollama_config(self) -> None:
+        if "ollama" in self.translation_providers and not self.ollama_url:
+            raise ValueError("OLLAMA_URL is required when ollama is enabled")
+        if "ollama" in self.translation_providers and not self.ollama_model:
+            raise ValueError("OLLAMA_MODEL is required when ollama is enabled")
+        if self.ollama_url and not self.ollama_url.startswith(("http://", "https://")):
+            raise ValueError("OLLAMA_URL must start with http:// or https://")
+
     @model_validator(mode="after")
     def _validate_consistency(self) -> Self:
         self._check_postgres_logins()
@@ -211,6 +224,7 @@ class Settings(BaseSettings):
             ("http://", "https://")
         ):
             raise ValueError("LIBRETRANSLATE_URL must start with http:// or https://")
+        self._check_ollama_config()
 
         if self.session_keys is not None:
             try:
@@ -300,6 +314,8 @@ class Settings(BaseSettings):
             "admin_ids_count": len(self.admin_ids),
             "translation_providers": list(self.translation_providers),
             "libretranslate_api_key_configured": self.libretranslate_api_key is not None,
+            "ollama_configured": self.ollama_url is not None and self.ollama_model is not None,
+            "ollama_model": self.ollama_model if self.ollama_url is not None else None,
             "shared_cache_enabled": self.shared_cache_enabled,
             "quota_defaults": {
                 "daily_count": self.quota_daily_count,

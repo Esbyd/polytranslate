@@ -8,7 +8,7 @@ from polytranslate.core.config import Settings
 from polytranslate.translation.base import CostUnit, Price, Provider
 from polytranslate.translation.cache import RedisCache, TranslationCache
 from polytranslate.translation.gateway import GatewayConfig, TranslationGateway
-from polytranslate.translation.providers import LibreTranslateProvider, MockProvider
+from polytranslate.translation.providers import LibreTranslateProvider, MockProvider, OllamaProvider
 from polytranslate.translation.quota import GlobalLimits, QuotaLimits
 
 
@@ -26,6 +26,18 @@ def build_providers(settings: Settings) -> list[Provider]:
                     settings.libretranslate_url,
                     api_key=settings.libretranslate_api_key,
                     price=Price(CostUnit.CHAR, settings.libretranslate_usd_per_m_chars),
+                    timeout_s=settings.translation_timeout_s,
+                )
+            )
+        elif name == "ollama":
+            if settings.ollama_url is None or settings.ollama_model is None:
+                raise ValueError("OLLAMA_URL and OLLAMA_MODEL are required")
+            providers.append(
+                OllamaProvider(
+                    settings.ollama_url,
+                    settings.ollama_model,
+                    max_chars=settings.ollama_max_chars,
+                    num_ctx=settings.ollama_num_ctx,
                     timeout_s=settings.translation_timeout_s,
                 )
             )
