@@ -96,14 +96,14 @@ For manual setup, follow:
 
 Release tags are published to GitHub Container Registry (GHCR) by GitHub Actions:
 
-- Application: `ghcr.io/Esbyd/polytranslate:<version>`
-- Backup utility: `ghcr.io/Esbyd/polytranslate-backup:<version>`
+- Application: `ghcr.io/esbyd/polytranslate:<version>`
+- Backup utility: `ghcr.io/esbyd/polytranslate-backup:<version>`
 
 For example, after the image workflow has completed for a release:
 
 ```bash
-docker pull ghcr.io/Esbyd/polytranslate:v0.1.0.0
-docker pull ghcr.io/Esbyd/polytranslate-backup:v0.1.0.0
+docker pull ghcr.io/esbyd/polytranslate:v0.1.0.0
+docker pull ghcr.io/esbyd/polytranslate-backup:v0.1.0.0
 ```
 
 Deploy with the production Compose override by setting the version in your environment (or `.env`):
