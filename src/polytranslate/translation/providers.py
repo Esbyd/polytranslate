@@ -23,6 +23,12 @@ _HTTP_CLIENT_ERROR: Final = 400
 _HTTP_TOO_MANY_REQUESTS: Final = 429
 _HTTP_SERVER_ERROR: Final = 500
 
+def _raise_ollama_http_error(status: int) -> None:
+    """Raise a sanitized provider error for an unsuccessful Ollama response."""
+    retryable = status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
+    raise ProviderError(f"http_{status}", retryable=retryable)
+
+
 
 class MockProvider:
     """Answers ``"[<lang>] <text>"`` (or a fixed ``output``). Never touches the network."""
@@ -275,9 +281,7 @@ class OllamaProvider:
             async with self._client().post(self._url, json=payload) as response:
                 status = response.status
                 if status >= _HTTP_CLIENT_ERROR:
-                    if status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR:
-                        raise ProviderError(f"http_{status}", retryable=True)
-                    raise ProviderError(f"http_{status}", retryable=False)
+                    _raise_ollama_http_error(status)
                 data: Any = await response.json(content_type=None)
         except ProviderError:
             raise
