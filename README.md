@@ -53,12 +53,20 @@ For a production VPS, choose resources based on expected users, message volume, 
 
 ## Quick start — Ubuntu/Debian server
 
-The one-command installer supports a fresh Ubuntu/Debian server and interactively requests Telegram credentials. Review the script before running it:
+The short installer link below supports a fresh Ubuntu/Debian server and interactively requests Telegram credentials. Review the script before running it:
+
+**Short install link:** [install.sh](https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/scripts/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh -o install.sh
 less install.sh
 sudo bash install.sh
+```
+
+For a one-line launch (only after reviewing the installer source):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh)
 ```
 
 The installer installs Docker if needed, clones the public repository, creates a local `.env`, asks for Telegram credentials without echoing hidden values, generates local secret files, runs migrations, checks connectivity, and starts the services.
@@ -112,8 +120,8 @@ Read [the risk register](docs/security/risk-register_FA.md) and [production evid
 
 ## Contributing
 
-Issues and pull requests are welcome. Please do not include credentials, private Telegram content, real user session files, or production logs in bug reports. A contribution license has not been selected yet; until a `LICENSE` file is added, the repository should not be treated as granting general permission to reuse, modify, or redistribute the code.
+Issues and pull requests are welcome. Please do not include credentials, private Telegram content, real user session files, or production logs in bug reports. Contributions are accepted under the repository's MIT license.
 
 ## License
 
-No license has been selected yet. All rights are reserved by default. See the repository owner before reusing or redistributing this project.
+This project is licensed under the [MIT License](LICENSE).
