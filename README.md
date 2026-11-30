@@ -1,5 +1,7 @@
 # PolyTranslate
 
+[English](README.md) · [فارسی](README.fa.md)
+
 **A multi-tenant Telegram translation relay** — users connect their own Telegram accounts, select source chats, and receive translated messages in a dedicated destination forum group.
 
 > **Project status:** The implementation has reached the Phase 9 engineering milestone. Core services, migrations, security controls, media handling, monitoring, and deployment tooling are present. This is **not yet declared production-ready**: the live end-to-end acceptance test with real Telegram accounts/bot credentials and the remaining operational risk sign-offs are still required. See the Persian production evidence and risk register.
@@ -22,6 +24,20 @@ The current implementation includes:
 - **Mock provider** — deterministic test/development provider; it is rejected in production.
 
 Ollama is optional and is not bundled into the application image or Compose stack: operators install and manage the Ollama runtime and model separately. The application connects to it over a private network. Never expose an unauthenticated Ollama port (default `11434`) directly to the public internet.
+
+### Ollama configuration
+
+Set the following values in the server's local `.env` file (do not commit that file):
+
+```dotenv
+TRANSLATION_PROVIDERS=ollama
+OLLAMA_URL=http://<private-ollama-host>:11434
+OLLAMA_MODEL=qwen3.5:9b
+OLLAMA_MAX_CHARS=6000
+OLLAMA_NUM_CTX=8192
+```
+
+Use a private address reachable from the PolyTranslate application. The model name must match a model already pulled into the Ollama host. Increase `TRANSLATION_TIMEOUT_S` when CPU-only inference needs more time. You can list multiple providers in fallback order, for example `TRANSLATION_PROVIDERS=ollama,libretranslate`.
 
 ## Architecture
 
