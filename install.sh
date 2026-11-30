@@ -2,13 +2,13 @@
 # PolyTranslate — single-command installer for a FRESH Ubuntu/Debian server.
 #
 # Usage:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/install.sh)
 #
 # This is the short root-level entry point. The canonical installer is maintained
 # at scripts/install.sh. Keep this file in sync with that script.
 set -euo pipefail
 
-REPO_URL="${POLYTRANSLATE_REPO:-https://github.com/emadsardarzahi/polytranslate.git}"
+REPO_URL="${POLYTRANSLATE_REPO:-https://github.com/Esbyd/polytranslate.git}"
 INSTALL_DIR="${POLYTRANSLATE_DIR:-/opt/polytranslate}"
 BRANCH="${POLYTRANSLATE_BRANCH:-main}"
 
