@@ -78,6 +78,30 @@ For manual setup, follow:
 
 **Important:** Keep `.env`, `secrets/*` (except the explanatory README), Telegram session files, database dumps, and private backup keys off Git. Never paste credentials into issues or discussions. Use a separate test Telegram account and test group before connecting real sources.
 
+## Prebuilt Docker images
+
+Release tags are published to GitHub Container Registry (GHCR) by GitHub Actions:
+
+- Application: `ghcr.io/emadsardarzahi/polytranslate:<version>`
+- Backup utility: `ghcr.io/emadsardarzahi/polytranslate-backup:<version>`
+
+For example, after the image workflow has completed for a release:
+
+```bash
+docker pull ghcr.io/emadsardarzahi/polytranslate:v0.1.0.0
+docker pull ghcr.io/emadsardarzahi/polytranslate-backup:v0.1.0.0
+```
+
+Deploy with the production Compose override by setting the version in your environment (or `.env`):
+
+```bash
+echo 'PT_IMAGE_TAG=v0.1.0.0' >> .env
+docker compose -f compose.yaml -f compose.prod.yaml pull
+docker compose -f compose.yaml -f compose.prod.yaml up -d
+```
+
+The image workflow runs for pushed `v*` tags and can also be started manually from the Actions tab. The first publication must finish before the example pull commands work. Review the release notes and production runbooks before deploying; published images do not imply production readiness.
+
 ## Local development
 
 ```bash
@@ -117,6 +141,10 @@ Read [the risk register](docs/security/risk-register_FA.md) and [production evid
 - [Architecture Decision Records](docs/adr/README.md)
 - [Production evidence — Persian](docs/security/production-evidence_FA.md)
 - [Security risk register — Persian](docs/security/risk-register_FA.md)
+
+## AI-assisted collaboration
+
+This repository includes shared instructions for AI coding agents: [AGENTS.md](AGENTS.md) is the canonical guide used by Codex and other agents, and [CLAUDE.md](CLAUDE.md) points Claude Code to the same rules. Both tools are welcome for implementation, review, and testing. Coordinate concurrent edits, inspect the working tree before changes, and never commit secrets or claim tests passed unless they were actually run.
 
 ## Contributing
 
