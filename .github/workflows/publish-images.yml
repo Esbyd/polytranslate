@@ -36,7 +36,7 @@ jobs:
         id: app-meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/esbyd/polytranslate
           tags: |
             type=ref,event=tag
             type=ref,event=branch
@@ -58,7 +58,7 @@ jobs:
         id: backup-meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}-backup
+          images: ghcr.io/esbyd/polytranslate-backup
           tags: |
             type=ref,event=tag
             type=ref,event=branch
