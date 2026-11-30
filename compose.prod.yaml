@@ -37,7 +37,7 @@ services:
 
   migrate:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -49,7 +49,7 @@ services:
 
   bot:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -62,7 +62,7 @@ services:
 
   listener:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -74,7 +74,7 @@ services:
 
   relay:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -86,7 +86,7 @@ services:
 
   translator:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -98,7 +98,7 @@ services:
 
   deliverer:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -111,7 +111,7 @@ services:
 
   janitor:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
@@ -123,7 +123,7 @@ services:
 
   backup:
     <<: *hardening
-    image: ${PT_BACKUP_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate-backup}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_BACKUP_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate-backup}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     deploy:
       replicas: 1  # one scheduler; two would write two dumps a day
       resources:
@@ -132,7 +132,7 @@ services:
 
   app-check:
     <<: *hardening
-    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/emadsardarzahi/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
+    image: ${PT_IMAGE_REPOSITORY:-ghcr.io/Esbyd/polytranslate}:${PT_IMAGE_TAG:?set PT_IMAGE_TAG}
     environment:
       ENVIRONMENT: prod
       LOG_FORMAT: json
