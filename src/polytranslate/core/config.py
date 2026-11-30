@@ -197,6 +197,14 @@ class Settings(BaseSettings):
             if not value or not value.isascii() or not value.isprintable():
                 raise ValueError("POSTGRES_APP_PW must be printable ASCII")
 
+    def _check_ollama_config(self) -> None:
+        if "ollama" in self.translation_providers and not self.ollama_url:
+            raise ValueError("OLLAMA_URL is required when ollama is enabled")
+        if "ollama" in self.translation_providers and not self.ollama_model:
+            raise ValueError("OLLAMA_MODEL is required when ollama is enabled")
+        if self.ollama_url and not self.ollama_url.startswith(("http://", "https://")):
+            raise ValueError("OLLAMA_URL must start with http:// or https://")
+
     @model_validator(mode="after")
     def _validate_consistency(self) -> Self:
         self._check_postgres_logins()
@@ -216,12 +224,7 @@ class Settings(BaseSettings):
             ("http://", "https://")
         ):
             raise ValueError("LIBRETRANSLATE_URL must start with http:// or https://")
-        if "ollama" in self.translation_providers and not self.ollama_url:
-            raise ValueError("OLLAMA_URL is required when ollama is enabled")
-        if "ollama" in self.translation_providers and not self.ollama_model:
-            raise ValueError("OLLAMA_MODEL is required when ollama is enabled")
-        if self.ollama_url and not self.ollama_url.startswith(("http://", "https://")):
-            raise ValueError("OLLAMA_URL must start with http:// or https://")
+        self._check_ollama_config()
 
         if self.session_keys is not None:
             try:
