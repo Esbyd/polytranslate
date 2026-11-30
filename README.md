@@ -1,37 +1,79 @@
 # PolyTranslate
 
-Multi-tenant service that reads Telegram sources through each user's own MTProto session,
-translates every message into each of the user's target languages, and republishes the
-translations through a central bot into the user's destination group (PT-SRS-001 v1.0).
+**A multi-tenant Telegram translation relay** — users connect their own Telegram accounts, select source chats, and receive translated messages in a dedicated destination forum group.
 
-**Status:** Phase 1 (project foundation). There is no product functionality yet: only
-configuration, secure logging, tooling, containers and the decision records.
+> **Project status:** The implementation has reached the Phase 9 engineering milestone. Core services, migrations, security controls, media handling, monitoring, and deployment tooling are present. This is **not yet declared production-ready**: the live end-to-end acceptance test with real Telegram accounts/bot credentials and the remaining operational risk sign-offs are still required. See the Persian production evidence and risk register.
 
-## Layout
+## What it does
 
-```
-src/polytranslate/
-├── core/         config (pydantic-settings), structlog + redaction, errors
-├── apps/         entrypoints; Phase 1: CLI (gen-secrets, config-check, doctor)
-├── security/     key ring, ownership guards            (Phase 2)
-├── db/           models, repositories, migrations      (Phase 2)
-├── domain/       transport-agnostic services           (Phases 2-7)
-├── telegram/     aiogram bot, Telethon, Bot API sender (Phases 3, 4, 6)
-├── translation/  gateway and provider adapters         (Phase 5)
-├── media/        media pipeline                        (Phase 8)
-└── jobs/         outbox relay and Taskiq tasks         (Phase 4)
-docs/adr/         architecture decision records
-```
+- **Multi-tenant architecture:** each user's data and sources are isolated with PostgreSQL row-level security (RLS).
+- **Telegram account connection:** QR login is primary; phone/code login and 2FA are supported as fallback. MTProto sessions are encrypted with AES-256-GCM and a versioned key ring.
+- **Source ingestion:** a per-user Telethon listener reads selected channels/groups, tracks edits/deletions, and writes jobs to a transactional PostgreSQL outbox.
+- **Translation pipeline:** provider abstraction, fallback routing, caching, link/mention preservation, text splitting, retry handling, and per-user quota/cost accounting.
+- **Forum delivery:** a central Telegram bot creates/maintains a forum topic for each source and posts translations there, with rate limiting and idempotent delivery.
+- **Media:** temporary media storage and reposting for supported photos, videos, and documents; configured maximum upload size is 50 MB.
+- **Operations:** Docker Compose services, health heartbeats, admin alerts, migrations, encrypted database backups, restore tooling, and Persian runbooks.
+
+## Translation engines
+
+The current implementation includes:
+- **LibreTranslate** — self-hosted translation service through its HTTP API.
+- **Mock provider** — deterministic test/development provider; it is rejected in production.
+
+Paid LLM/API providers are **not included yet**. Do not assume that an LLM engine, automatic language detection quality, or a paid-provider integration is available until it is implemented and documented.
+
+## Architecture
+
+The application is a Python modular monolith deployed as separate Docker Compose processes:
+
+| Service | Responsibility |
+|---|---|
+| `bot` | Telegram conversation interface, account linking, admin alerts |
+| `listener` | Per-user MTProto source listener |
+| `relay` | Moves committed PostgreSQL outbox jobs to Redis |
+| `translator` | Translation, cache, quota and provider fallback |
+| `deliverer` | Sends translations/media to destination forum topics |
+| `janitor` | Removes expired media and retained pipeline data |
+| `postgres` | Persistent state, tenant isolation and transactional outbox |
+| `redis` | Task queue broker |
+| `backup` | Scheduled encrypted PostgreSQL backups (optional profile) |
+
+PostgreSQL and Redis do not publish host ports. Long-running services use a restricted runtime database role; migrations and backups use separate credentials.
 
 ## Requirements
 
-* Python 3.12 and [uv](https://docs.astral.sh/uv/) for local development
-* Docker with Compose v2.23+ (for `env_file.required`)
+- Python 3.12
+- [uv](https://docs.astral.sh/uv/) for local development
+- Docker Engine and Docker Compose v2 for the full stack
+- A Telegram application from [my.telegram.org](https://my.telegram.org)
+- A bot token from [@BotFather](https://t.me/BotFather)
+- A Telegram user ID for each administrator
+
+For a production VPS, choose resources based on expected users, message volume, media traffic, and retention. The repository does not yet publish a load-tested minimum VPS specification.
+
+## Quick start — Ubuntu/Debian server
+
+The one-command installer supports a fresh Ubuntu/Debian server and interactively requests Telegram credentials. Review the script before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/scripts/install.sh -o install.sh
+less install.sh
+sudo bash install.sh
+```
+
+The installer installs Docker if needed, clones the public repository, creates a local `.env`, asks for Telegram credentials without echoing hidden values, generates local secret files, runs migrations, checks connectivity, and starts the services.
+
+For manual setup, follow:
+- [Operations runbook (Persian)](docs/runbooks/operations_FA.md)
+- [Backup and restore runbook (Persian)](docs/runbooks/backup-restore_FA.md)
+- [Secrets guide](secrets/README.md)
+
+**Important:** Keep `.env`, `secrets/*` (except the explanatory README), Telegram session files, database dumps, and private backup keys off Git. Never paste credentials into issues or discussions. Use a separate test Telegram account and test group before connecting real sources.
 
 ## Local development
 
-```
-uv sync
+```bash
+uv sync --locked --all-groups
 uv run polytranslate gen-secrets
 cp .env.example .env
 uv run ruff check .
@@ -40,43 +82,38 @@ uv run mypy
 uv run pytest
 ```
 
-`gen-secrets` creates random `secrets/postgres_pw` and `secrets/redis_pw` and never overwrites
-existing files.
+Run the development stack:
 
-## Docker Compose
-
-```
+```bash
 docker compose -f compose.yaml -f compose.dev.yaml up --build
 ```
 
-The `app-check` service validates configuration and connectivity to PostgreSQL and Redis, then
-exits with code 0. Run the test suite, including integration tests, inside the network:
+The development Compose file includes a local LibreTranslate service for integration/live-engine tests. The first start downloads language models; subsequent starts reuse the Docker volume.
 
-```
-docker compose -f compose.yaml -f compose.dev.yaml run --rm -e PT_INTEGRATION=1 tools pytest
-```
+## Security and privacy
 
-The `tools` container also starts a local LibreTranslate server (`libretranslate` service, dev
-only, en/de/fa models) for the live engine tests. Its first start downloads about 600 MB of
-models into the `lt_models` volume; later runs reuse them.
+- `.env`, generated secret files, and Telegram session files are excluded by `.gitignore` and `.dockerignore`.
+- Telegram sessions are encrypted at rest; key material is stored separately from the database.
+- Tenant-owned records are protected with PostgreSQL RLS and ownership checks.
+- PostgreSQL and Redis are restricted to the internal Docker network.
+- Logs use structured redaction; message bodies and login secrets should not be logged.
+- Private content is restricted from third-party providers unless explicit permission is granted by the product policy.
+- Backups are encrypted with `age`; the private decryption key must remain off the server.
 
-Production:
+Read [the risk register](docs/security/risk-register_FA.md) and [production evidence](docs/security/production-evidence_FA.md) before deploying. The current risk register and evidence are drafts pending product-owner acceptance. In particular, complete the real Telegram smoke/acceptance tests, privacy/terms documentation, global spending safeguards, and backup-restore verification on the target production server.
 
-```
-PT_IMAGE_TAG=0.1.0 docker compose -f compose.yaml -f compose.prod.yaml build
-PT_IMAGE_TAG=0.1.0 docker compose -f compose.yaml -f compose.prod.yaml up -d
-```
+## Project documents
 
-PostgreSQL and Redis **never publish ports**, in dev or prod (ADR-0007). Use
-`docker compose exec postgres psql -U polytranslate` for manual access.
+- [Software Requirements Specification — Persian (DOCX)](docs/PolyTranslate_SRS_v1.0_FA_APPROVED.docx)
+- [Phase 0 decisions — Persian](docs/PolyTranslate_Phase0_Decisions_FA.md)
+- [Architecture Decision Records](docs/adr/README.md)
+- [Production evidence — Persian](docs/security/production-evidence_FA.md)
+- [Security risk register — Persian](docs/security/risk-register_FA.md)
 
-## Security basics
+## Contributing
 
-* Never commit `.env`, `secrets/*` or `*.session` files; they are ignored by git and Docker.
-* Every log line passes through secret redaction (ADR-0005). Still: never log message
-  content, login codes, phone numbers or session data on purpose.
-* `ENVIRONMENT=prod` refuses weak secrets, `DEBUG` logging and non-JSON logs.
+Issues and pull requests are welcome. Please do not include credentials, private Telegram content, real user session files, or production logs in bug reports. A contribution license has not been selected yet; until a `LICENSE` file is added, the repository should not be treated as granting general permission to reuse, modify, or redistribute the code.
 
-## Decisions
+## License
 
-See [docs/adr](docs/adr/README.md). Product decisions: `docs/PolyTranslate_Phase0_Decisions_FA.md`.
+No license has been selected yet. All rights are reserved by default. See the repository owner before reusing or redistributing this project.
