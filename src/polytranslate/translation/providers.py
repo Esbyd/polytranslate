@@ -23,6 +23,7 @@ _HTTP_CLIENT_ERROR: Final = 400
 _HTTP_TOO_MANY_REQUESTS: Final = 429
 _HTTP_SERVER_ERROR: Final = 500
 
+
 def _raise_ollama_http_error(status: int) -> None:
     """Raise a sanitized provider error for an unsuccessful Ollama response."""
     retryable = status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR
