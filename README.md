@@ -39,6 +39,10 @@ OLLAMA_NUM_CTX=8192
 
 Use a private address reachable from the PolyTranslate application. The model name must match a model already pulled into the Ollama host. Increase `TRANSLATION_TIMEOUT_S` when CPU-only inference needs more time. You can list multiple providers in fallback order, for example `TRANSLATION_PROVIDERS=ollama,libretranslate`.
 
+## Bot interface languages
+
+The Telegram bot interface is available in Persian and English. It follows each user's Telegram language: Persian is selected for Persian or unknown language settings; other language settings use English.
+
 ## Architecture
 
 The application is a Python modular monolith deployed as separate Docker Compose processes:
@@ -115,7 +119,14 @@ Release tags are published to GitHub Container Registry (GHCR) by GitHub Actions
 - Application: `ghcr.io/esbyd/polytranslate:<version>`
 - Backup utility: `ghcr.io/esbyd/polytranslate-backup:<version>`
 
-For example, after the image workflow has completed for a release:
+The `main` tag tracks the latest successful build from the default branch. Version tags are published when a `v*` tag is pushed.
+
+```bash
+docker pull ghcr.io/esbyd/polytranslate:main
+docker pull ghcr.io/esbyd/polytranslate-backup:main
+```
+
+For a versioned release (after its image workflow has completed):
 
 ```bash
 docker pull ghcr.io/esbyd/polytranslate:v0.1.0.0
