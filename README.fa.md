@@ -107,7 +107,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/ins
 - برنامه: `ghcr.io/esbyd/polytranslate:<version>`
 - ابزار backup: `ghcr.io/esbyd/polytranslate-backup:<version>`
 
-برای نمونه، پس از پایان موفق workflow انتشار نسخه:
+برچسب `main` آخرین build موفق شاخهٔ اصلی را دنبال می‌کند. برچسب نسخه نیز هنگام push شدن tag با پیشوند `v` منتشر می‌شود.
+
+```bash
+docker pull ghcr.io/esbyd/polytranslate:main
+docker pull ghcr.io/esbyd/polytranslate-backup:main
+```
+
+برای دریافت نسخهٔ مشخص (پس از پایان workflow انتشار همان نسخه):
 
 ```bash
 docker pull ghcr.io/esbyd/polytranslate:v0.1.0.0
