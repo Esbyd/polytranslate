@@ -55,10 +55,10 @@ For a production VPS, choose resources based on expected users, message volume, 
 
 The short installer link below supports a fresh Ubuntu/Debian server and interactively requests Telegram credentials. Review the script before running it:
 
-**Short install link:** [install.sh](https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh)
+**Short install link:** [install.sh](https://raw.githubusercontent.com/Esbyd/polytranslate/main/install.sh)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/install.sh -o install.sh
 less install.sh
 sudo bash install.sh
 ```
@@ -66,7 +66,7 @@ sudo bash install.sh
 For a one-line launch (only after reviewing the installer source):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/install.sh)
 ```
 
 The installer installs Docker if needed, clones the public repository, creates a local `.env`, asks for Telegram credentials without echoing hidden values, generates local secret files, runs migrations, checks connectivity, and starts the services.
@@ -82,14 +82,14 @@ For manual setup, follow:
 
 Release tags are published to GitHub Container Registry (GHCR) by GitHub Actions:
 
-- Application: `ghcr.io/emadsardarzahi/polytranslate:<version>`
-- Backup utility: `ghcr.io/emadsardarzahi/polytranslate-backup:<version>`
+- Application: `ghcr.io/Esbyd/polytranslate:<version>`
+- Backup utility: `ghcr.io/Esbyd/polytranslate-backup:<version>`
 
 For example, after the image workflow has completed for a release:
 
 ```bash
-docker pull ghcr.io/emadsardarzahi/polytranslate:v0.1.0.0
-docker pull ghcr.io/emadsardarzahi/polytranslate-backup:v0.1.0.0
+docker pull ghcr.io/Esbyd/polytranslate:v0.1.0.0
+docker pull ghcr.io/Esbyd/polytranslate-backup:v0.1.0.0
 ```
 
 Deploy with the production Compose override by setting the version in your environment (or `.env`):
