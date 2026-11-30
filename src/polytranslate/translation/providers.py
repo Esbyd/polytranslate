@@ -29,7 +29,6 @@ def _raise_ollama_http_error(status: int) -> None:
     raise ProviderError(f"http_{status}", retryable=retryable)
 
 
-
 class MockProvider:
     """Answers ``"[<lang>] <text>"`` (or a fixed ``output``). Never touches the network."""
 
