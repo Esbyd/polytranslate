@@ -2,13 +2,13 @@
 # PolyTranslate — single-command installer for a FRESH Ubuntu/Debian server.
 #
 # Usage (public repo):
-#   bash <(curl -fsSL https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/scripts/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/Esbyd/polytranslate/main/scripts/install.sh)
 #
 # Usage (private repo — export a GitHub PAT with `repo` scope first; it is used
 # ONLY in-memory for this run, never written to disk or echoed):
 #   export GITHUB_TOKEN=ghp_xxx
 #   bash <(curl -fsSL -H "Authorization: token $GITHUB_TOKEN" \
-#     https://raw.githubusercontent.com/emadsardarzahi/polytranslate/main/scripts/install.sh)
+#     https://raw.githubusercontent.com/Esbyd/polytranslate/main/scripts/install.sh)
 #
 # What this script does:
 #   1. Installs git/curl/ca-certificates and Docker Engine + compose plugin if missing.
@@ -21,7 +21,7 @@
 # Nothing here ever prints a secret back to the terminal or writes one to a log.
 set -euo pipefail
 
-REPO_URL="${POLYTRANSLATE_REPO:-https://github.com/emadsardarzahi/polytranslate.git}"
+REPO_URL="${POLYTRANSLATE_REPO:-https://github.com/Esbyd/polytranslate.git}"
 INSTALL_DIR="${POLYTRANSLATE_DIR:-/opt/polytranslate}"
 BRANCH="${POLYTRANSLATE_BRANCH:-main}"
 
