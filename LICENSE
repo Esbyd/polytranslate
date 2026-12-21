@@ -1,6 +1,6 @@
-MIT License
+MITNC License (MIT + No Claude)
 
-Copyright (c) 2026 PolyTranslate contributors
+Copyright (c) 2026 Esbyd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -11,6 +11,14 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+NO CLAUDE CLAUSE:
+Notwithstanding the above, no permission is granted to Anthropic, PBC, its
+subsidiaries, affiliates, successors, or assigns, nor to any person or entity
+acting on behalf of or for the benefit of Anthropic or its Claude models,
+products, or services, to use, copy, modify, merge, publish, distribute,
+sublicense, sell, train on, fine-tune on, evaluate with, or otherwise exploit
+the Software or any portion thereof, in whole or in part, for any purpose.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
